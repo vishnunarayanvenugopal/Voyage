@@ -1,0 +1,4 @@
+# Runtime: Python 3.11+ stdlib only (http.server, sqlite3) — no web framework needed.
+PyYAML>=6.0
+# Dev / test only:
+pytest>=7.0

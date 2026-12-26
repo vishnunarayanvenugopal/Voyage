@@ -1,0 +1,11 @@
+*.db
+*.db-shm
+*.db-wal
+team-context/
+scratch/
+.env
+*.log
+__pycache__/
+.pytest_cache/
+*.pyc
+.DS_Store

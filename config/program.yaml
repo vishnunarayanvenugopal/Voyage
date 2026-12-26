@@ -1,0 +1,220 @@
+# VOYAGE Work Harness — single source of truth.
+# 100% generic: ALL program/product knowledge lives here, never in code or UI.
+# Swap this file to re-target the harness at any program.
+
+program:
+  name: "VOYAGE"
+  navigator: "Captain"
+  budget_usd: 200.0
+  currency: USD
+  orchestrator_runner: aihub
+  orchestrator_timeout_s: 30
+  tiering:
+    plan_runner: aihub
+    worker_runner: claude_cli
+    light_runner: bash
+
+# Projects list: each entry scopes tracks/tasks/threads/decisions/topology.
+# Add new entries here; the UI <select> and GET /api/projects are driven by this list.
+projects:
+  - id: default
+    name: "Default"
+    description: "Main VOYAGE workspace"
+  - id: proj-alpha
+    name: "Project Alpha"
+    description: "Alpha project (config/projects/proj-alpha.yaml)"
+  - id: proj-beta
+    name: "Project Beta"
+    description: "Beta project (config/projects/proj-beta.yaml)"
+
+# Pluggable worker runners. Code instantiates by `type`; everything else is data.
+runners:
+  - id: claude_cli
+    label: "Claude CLI"
+    type: claude_cli
+    bin: claude
+    models:
+      opus: us.anthropic.claude-opus-4-5-20251101-v1:0
+      sonnet: claude-sonnet-4-6
+      haiku: haiku
+    model: haiku
+    chat_model_alias: haiku
+    cli_flags: [-p, --permission-mode, bypassPermissions, --output-format, stream-json]
+    env:
+      CLAUDE_CONFIG_DIR: ~/.claude
+      CLAUDE_CODE_USE_BEDROCK: "0"
+    cost_category: llm
+    enabled: true
+  - id: opencode
+    label: "OpenCode CLI"
+    type: opencode_cli
+    bin: opencode
+    cost_category: llm
+    enabled: true
+    run_flags: [run, -m, "{model}", --format, json, --log-level, error]
+    models:
+      coder: vendor/vendor/coder
+      reasoner: vendor/vendor/reasoner
+      chat: vendor/vendor/chat
+    default_model: coder
+    chat_model_alias: chat
+  - id: helix_v1
+    label: "OpenAI-compat raw /v1"
+    type: openai_compatible
+    base_url_env: HELIX_BASE_URL
+    api_key_env: HELIX_API_KEY
+    model: default
+    cost_category: llm
+    enabled: true
+  - id: aihub
+    label: "Generic / OpenCode"
+    type: openai_compatible
+    base_url_env: AIHUB_BASE_URL
+    api_key_env: AIHUB_API_KEY
+    model: vendor/vendor/chat
+    cost_category: llm
+    enabled: true
+  - id: bash
+    label: "Bash watcher"
+    type: bash
+    cost_category: compute
+    enabled: true
+
+# Native Policy Gate (Layer 1). Shell execution delegates to command-shims (Layer 2).
+policy:
+  max_turns: 8
+  max_retries: 2
+  max_budget_usd_per_task: 10.0
+  context_ceiling_tokens: 40000
+  allowed_branches: [develop, dev, staging]
+  protected_branches: [main, master, production, prod]
+  gate_required_for: [main, master, production, prod]
+  shim_dir: ~/.config/command-shims
+  # preflight_script: /path/to/ensure_dev_kube.sh
+  dev_branches: [develop, dev]
+  dev_namespaces: [dev-namespace, workspace]
+  protected_namespaces: [staging-namespace, production]
+  approval_env: {k8s: K8S_APPROVAL_REASON, git: GIT_APPROVAL_REASON}
+  standing_dev_approval: true
+  stall_patterns:
+    KUBE_401: "(?i)401|unauthorized|forbidden"
+    MACOS_TCC_HANG: "(?i)osascript|tcc|accessibility"
+    HEADLESS_CONFIRM_STOP: "\\[y/N\\]|\\(y/n\\)|press enter"
+    CI_WAIT: "(?i)waiting for|queued|in_progress"
+    POLICY_BLOCK: "(?i)blocked by policy|shim"
+  silent_hang_s: 180
+  zero_secret_echo: true
+  # Prepended to the worker intent for shadow-mode runs (isolated replica).
+  # {run_id} is replaced with the run's id.
+  shadow_preamble: |
+    SHADOW MODE (isolated dry replica) for run {run_id}:
+    - Work only inside an isolated temporary git worktree at /tmp/wt-shadow-{run_id}; create it if it does not exist.
+    - Make edits and run local tests inside that worktree only.
+    - Do NOT push to any git remote and do NOT open or update pull/merge requests.
+    - Do NOT mutate live clusters, namespaces, or shared environments.
+    - Finish with a concise handoff: changes, test results, and risks.
+  # Patterns that must never be echoed/executed in a way that reveals secrets.
+  secret_patterns:
+    - "(?i)(api[_-]?key|secret|token|password|passwd|bearer)\\s*[=:]\\s*\\S+"
+    - "(?i)AKIA[0-9A-Z]{16}"
+    - "-----BEGIN [A-Z ]*PRIVATE KEY-----"
+  # Raw commands that leak env/secrets are blocked and routed through shims instead.
+  blocked_command_patterns:
+    - "(?i)\\bprintenv\\b"
+    - "(?i)\\benv\\b\\s*$"
+    - "(?i)cat\\s+.*(\\.env|credentials|id_rsa|\\.pem|secret)"
+
+# Lightweight periodic monitor + auto-kicker (all thresholds/labels live here).
+monitor:
+  enabled: true
+  interval_s: 900.0
+  runner: claude_cli
+  model_alias: sonnet
+  max_run_s: 900
+  silent_hang_s: 180
+  loop_repeat_threshold: 3
+  max_kicks_per_task: 3
+  orphan_patterns: ["waiting for 1 background job"]
+  unmet_target_patterns: ["NOT MET", "Gate: NO-GO", "status=failed"]
+
+# Team collaboration settings (data only; code stays generic).
+team:
+  presence_ttl_s: 60
+  lock_ttl_s: 900
+  env_roll_ttl_s: 600
+  # Namespaces whose dispatch implies an exclusive singleton environment lease.
+  env_roll_namespaces: [dev-namespace, workspace]
+
+# Registered team members (person_id = member; project_id = team).
+members:
+  - person_id: member-a
+    display_name: "Member A"
+    role: lead
+    branch_prefix: "member-a/"
+    affinities: [track-custom-harness, track-agentic-pipeline]
+  - person_id: member-b
+    display_name: "Member B"
+    role: member
+    branch_prefix: "member-b/"
+    affinities: [track-coverage, track-test-refinement]
+
+# Seeded work tracks + sub-tracks — the VOYAGE 8 real Work Tracks.
+# The board renders these generically; code/UI carry none of these strings.
+tracks:
+  - id: track-custom-harness
+    name: "Custom Harness"
+    description: "Build and harden the bespoke orchestration harness and its brain."
+    sub_tracks:
+      - { id: st-harness-core, name: "Harness Core & Policy Gate" }
+      - { id: st-harness-brain, name: "Live LLM Brain" }
+      - { id: st-harness-ui, name: "Chat UI & Composer" }
+
+  - id: track-agentic-pipeline
+    name: "Agentic Test Pipeline"
+    description: "End-to-end agentic generation, run and streaming pipeline."
+    sub_tracks:
+      - { id: st-pipeline-gen, name: "Agentic Generation Stage" }
+      - { id: st-pipeline-run, name: "Live Run & Artifact Streaming" }
+
+  - id: track-coverage
+    name: "Coverage Enhancement"
+    description: "Raise automated coverage across modules and corner cases."
+    sub_tracks:
+      - { id: st-coverage-gaps, name: "Gap Analysis" }
+      - { id: st-coverage-fill, name: "Coverage Fill" }
+
+  - id: track-test-refinement
+    name: "Test Case Refinement"
+    description: "Sharpen, dedupe and stabilize existing cases."
+    sub_tracks:
+      - { id: st-refine-flaky, name: "Flaky Stabilization" }
+      - { id: st-refine-assert, name: "Assertion Tightening" }
+      - { id: st-refine-prune, name: "Redundant Case Pruning [GATE]" }
+
+  - id: track-scalability
+    name: "Scalability & Reliability"
+    description: "Scale the runners and keep the harness reliable under load."
+    sub_tracks:
+      - { id: st-scale-load, name: "Load & Soak" }
+      - { id: st-scale-resilience, name: "Resilience & Recovery" }
+
+  - id: track-func-migration
+    name: "Functional Test Migration"
+    description: "Migrate legacy functional suites onto the new pipeline."
+    sub_tracks:
+      - { id: st-migrate-inventory, name: "Legacy Inventory" }
+      - { id: st-migrate-port, name: "Port & Verify" }
+
+  - id: track-process-exec
+    name: "Process & Executive"
+    description: "Operating model, roadmap and executive reporting."
+    sub_tracks:
+      - { id: st-process-roadmap, name: "Roadmap & Playbook" }
+      - { id: st-process-report, name: "Executive Reporting" }
+
+  - id: track-repo-sync
+    name: "Product Repo Sync"
+    description: "Keep harness and product repositories in sync."
+    sub_tracks:
+      - { id: st-repo-upstream, name: "Upstream Sync" }
+      - { id: st-repo-delta, name: "Delta Review" }

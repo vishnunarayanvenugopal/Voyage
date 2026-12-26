@@ -1,0 +1,48 @@
+# L1 — Project rules (owner-mutable). Separate scope from proj-alpha.
+project:
+  id: proj-beta
+  name: "Project Beta"
+  owner: bob
+  repo: "git@example.com:org/beta.git"
+  env: staging
+
+program:
+  name: "Project Beta Work"
+  director: bob
+  budget_usd: 120.0
+  currency: USD
+
+policy:
+  max_turns: 4
+  max_budget_usd_per_task: 3.0
+  context_ceiling_tokens: 12000
+  allowed_branches: [develop]
+
+runners:
+  - id: claude_cli
+    label: "Claude CLI"
+    type: claude_cli
+    model: claude-opus-4-8
+    cost_category: llm
+    enabled: true
+  - id: proj_runner
+    label: "Project Runner"
+    type: openai_compatible
+    base_url_env: BETA_BASE_URL
+    api_key_env: BETA_API_KEY
+    cred_ref: "keychain://director/bob/proj-beta/openai"
+    model: default
+    cost_category: llm
+    enabled: true
+
+tracks:
+  - id: track-ingest
+    name: "Beta Ingest"
+    description: "Ingest and normalize inputs."
+    sub_tracks:
+      - { id: st-ingest-parse, name: "Parse Inputs" }
+  - id: track-deploy
+    name: "Beta Deploy"
+    description: "Deploy and smoke-test."
+    sub_tracks:
+      - { id: st-deploy-smoke, name: "Deploy Smoke" }

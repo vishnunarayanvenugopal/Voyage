@@ -1,0 +1,50 @@
+# L1 — Project rules (owner-mutable). Tightens L0 caps; adds repo/runners/tracks.
+project:
+  id: proj-alpha
+  name: "Project Alpha"
+  owner: alice
+  repo: "git@example.com:org/alpha.git"
+  env: dev
+
+program:
+  name: "Project Alpha Work"
+  director: alice
+  budget_usd: 200.0
+  currency: USD
+
+# Tighten-only overrides (all <= L0 baseline).
+policy:
+  max_turns: 6
+  max_budget_usd_per_task: 5.0
+  context_ceiling_tokens: 15000
+  allowed_branches: [develop, staging]
+
+runners:
+  - id: claude_cli
+    label: "Claude CLI"
+    type: claude_cli
+    model: claude-opus-4-8
+    cost_category: llm
+    enabled: true
+  - id: proj_runner
+    label: "Project Runner"
+    type: openai_compatible
+    base_url_env: ALPHA_BASE_URL
+    api_key_env: ALPHA_API_KEY
+    cred_ref: "keychain://director/alice/proj-alpha/openai"
+    model: default
+    cost_category: llm
+    enabled: true
+
+tracks:
+  - id: track-build
+    name: "Alpha Build"
+    description: "Build and verify project deliverables."
+    sub_tracks:
+      - { id: st-build-verify, name: "Build Verify" }
+      - { id: st-build-ship, name: "Build Ship" }
+  - id: track-review
+    name: "Alpha Review"
+    description: "Review and gate pipelines."
+    sub_tracks:
+      - { id: st-review-online, name: "Online Review" }
