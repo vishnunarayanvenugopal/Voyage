@@ -1,0 +1,75 @@
+{
+  "version": "1.0",
+  "pack_name": "starter-team-context",
+  "description": "Generic starter team context pack for VOYAGE.",
+  "docs": [
+    {
+      "id": "mandatory-rules",
+      "path": "team/mandatory_rules.md",
+      "title": "Mandatory Rules",
+      "tags": [
+        "rules",
+        "security"
+      ],
+      "always_include": true,
+      "hash": "e85dcf650d24bde3c0310f73caa8a2c08817886d1368cdbc7207c1ed4491ff6a",
+      "updated_at": "2026-12-27T08:29:33Z",
+      "layer": "rule",
+      "kind": "rule",
+      "track_id": "",
+      "scope": "global",
+      "tier": "durable"
+    },
+    {
+      "id": "architecture",
+      "path": "team/architecture.md",
+      "title": "Architecture Overview",
+      "tags": [
+        "architecture",
+        "daemon"
+      ],
+      "always_include": false,
+      "hash": "0be553303f49dcff27749da276b8ed1251480c196fc89d6d043b017807f5e44b",
+      "updated_at": "2026-12-27T08:29:33Z",
+      "layer": "rule",
+      "kind": "rule",
+      "track_id": "",
+      "scope": "global",
+      "tier": "durable"
+    },
+    {
+      "id": "conventions",
+      "path": "team/conventions.md",
+      "title": "Coding Conventions",
+      "tags": [
+        "conventions",
+        "testing"
+      ],
+      "always_include": false,
+      "hash": "0367e3aba208b1e008b448c1e694eb2a20d43b42ab528f693353c1414f7fc3dc",
+      "updated_at": "2026-12-27T08:29:33Z",
+      "layer": "rule",
+      "kind": "rule",
+      "track_id": "",
+      "scope": "global",
+      "tier": "durable"
+    },
+    {
+      "id": "workflows",
+      "path": "team/workflows.md",
+      "title": "Delivery Workflows",
+      "tags": [
+        "workflows",
+        "ci"
+      ],
+      "always_include": false,
+      "hash": "ba3c348000a448400b9ea718aa555a3cabecbcdd16e62cd01296232f0d332a04",
+      "updated_at": "2026-12-27T08:29:33Z",
+      "layer": "rule",
+      "kind": "rule",
+      "track_id": "",
+      "scope": "global",
+      "tier": "durable"
+    }
+  ]
+}

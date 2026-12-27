@@ -1,7 +1,6 @@
 *.db
 *.db-shm
 *.db-wal
-team-context/
 scratch/
 .env
 *.log

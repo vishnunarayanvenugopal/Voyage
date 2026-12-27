@@ -1,3 +1,4 @@
+import shutil
 """Comprehensive tests for VOYAGE Team UI v3 implementation."""
 import os
 import re

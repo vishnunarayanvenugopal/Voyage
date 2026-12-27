@@ -34,9 +34,9 @@ runners:
     type: claude_cli
     bin: claude
     models:
-      opus: claude-opus-4-8
+      opus: us.anthropic.claude-opus-4-5-20251101-v1:0
       sonnet: claude-sonnet-4-6
-      haiku: claude-haiku-4-5
+      haiku: haiku
     model: haiku
     chat_model_alias: haiku
     cli_flags: [-p, --permission-mode, bypassPermissions, --output-format, stream-json]
