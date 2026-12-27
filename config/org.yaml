@@ -13,7 +13,7 @@ policy:
   allowed_branches: [develop, dev, staging]
   protected_branches: [main, master, production, prod]
   gate_required_for: [main, master, production, prod]
-  shim_dir: ~/.config/context_control_plane/command-shims
+  shim_dir: /path/to/command-shims
   zero_secret_echo: true
   # Secrets / credential references must never be echoed to the LLM.
   secret_patterns:

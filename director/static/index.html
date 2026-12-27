@@ -237,6 +237,8 @@
   .action-btn:hover{background:var(--accent);color:#fff}
   .action-btn.danger{border-color:var(--bad);color:var(--bad)}
   .action-btn.danger:hover{background:var(--bad);color:#fff}
+  .follow-up-btns{display:flex;gap:5px;flex-wrap:wrap;margin-top:6px;padding:0 2px}
+  .follow-up-btns .action-btn{font-size:11px;padding:3px 9px}
   /* ---- project select ---- */
   #project-select{background:var(--bg);color:var(--text);border:1px solid var(--border);
     border-radius:7px;padding:4px 8px;font:inherit;font-size:12px}
@@ -254,6 +256,23 @@
   .bubble table{width:100%;border-collapse:collapse;font-size:12.5px;margin:.4em 0}
   .bubble th,.bubble td{text-align:left;padding:5px 7px;border:1px solid var(--border)}
   .bubble th{background:var(--panel2);font-weight:600;font-size:11px}
+  /* chat table: full-width, smart-wrap, clean headers */
+  .bubble .chat-table{width:100%;border-collapse:collapse;font-size:12.5px;margin:.4em 0;border-radius:8px;overflow:hidden;border:1px solid var(--border)}
+  .bubble .chat-table th{background:var(--panel2);font-size:10.5px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);padding:6px 8px;white-space:nowrap}
+  .bubble .chat-table td{padding:5px 8px;border-bottom:1px solid var(--border);overflow-wrap:anywhere;word-break:break-word;vertical-align:top;min-width:60px;max-width:280px}
+  .bubble .chat-table tr:last-child td{border-bottom:0}
+  .bubble .chat-table tbody tr:nth-child(even){background:color-mix(in srgb,var(--panel2) 60%,transparent)}
+  .bubble .chat-table tbody tr:hover{background:color-mix(in srgb,var(--accent) 6%,transparent)}
+  /* status pill badges */
+  .st-pill{display:inline-block;border-radius:12px;padding:0 7px;font-size:10px;font-weight:700;border:1px solid currentColor}
+  .st-pill.st-done{color:var(--good);border-color:color-mix(in srgb,var(--good) 40%,var(--border));background:color-mix(in srgb,var(--good) 10%,transparent)}
+  .st-pill.st-blocked{color:var(--bad);border-color:color-mix(in srgb,var(--bad) 40%,var(--border));background:color-mix(in srgb,var(--bad) 10%,transparent)}
+  .st-pill.st-running{color:var(--accent);border-color:color-mix(in srgb,var(--accent) 40%,var(--border));background:color-mix(in srgb,var(--accent) 10%,transparent)}
+  .st-pill.st-pending{color:var(--warn);border-color:color-mix(in srgb,var(--warn) 40%,var(--border));background:color-mix(in srgb,var(--warn) 10%,transparent)}
+  /* table collapse toggle */
+  .tbl-toggle-row td{padding:4px 8px!important;background:var(--panel2)!important;border-bottom:0!important}
+  .tbl-more-btn{font-size:11px;padding:2px 10px;border-radius:12px;border:1px solid var(--border);background:transparent;color:var(--accent);cursor:pointer;width:100%;text-align:center}
+  .tbl-more-btn:hover{background:color-mix(in srgb,var(--accent) 10%,transparent)}
   /* ---- topology tab ---- */
   .topo-toolbar{display:flex;gap:7px;margin-bottom:10px;align-items:center;flex-wrap:wrap}
   .topo-canvas{width:100%;border:1px solid var(--border);border-radius:9px;background:var(--panel2);overflow:hidden}
@@ -366,7 +385,21 @@
   .composer textarea:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 16%,transparent)}
 
   /* crew strip + lanes accordion */
-  .crew-strip{padding:8px 14px;gap:8px;background:linear-gradient(180deg,var(--panel),color-mix(in srgb,var(--panel) 88%,var(--panel2)))}
+  .crew-strip{padding:4px 14px;gap:6px;min-height:36px;max-height:36px;overflow:hidden;flex-direction:row;flex-wrap:nowrap;align-items:center;overflow-x:auto}
+  .crew-strip:has(.lane-mini){flex-wrap:nowrap}
+  /* Mini lane pill in the bar */
+  .lane-mini{display:inline-flex;align-items:center;gap:5px;border:1px solid var(--border);background:var(--panel);border-radius:16px;padding:3px 10px;cursor:pointer;font-size:11px;white-space:nowrap;transition:border-color .15s var(--ease),background .15s var(--ease);flex:0 0 auto}
+  .lane-mini:hover,.lane-mini.active{border-color:color-mix(in srgb,var(--accent) 50%,var(--border));background:color-mix(in srgb,var(--accent) 8%,var(--panel))}
+  .lane-mini .lm-dot{width:7px;height:7px;border-radius:50%;background:var(--good);flex:0 0 auto}
+  .lane-mini .lm-dot.stuck{background:var(--bad)}
+  .lane-mini .lm-elapsed{font-family:ui-monospace,monospace;font-size:10px;color:var(--accent);font-weight:700;font-variant-numeric:tabular-nums}
+  /* Floating lane detail panel */
+  .lane-detail-panel{position:fixed;top:88px;right:16px;width:420px;max-width:94vw;max-height:calc(100vh - 110px);overflow-y:auto;background:var(--panel);border:1px solid var(--border);border-radius:13px;box-shadow:var(--shadow-lg);z-index:12;animation:tab-in .18s var(--ease)}
+  .lane-detail-panel[hidden]{display:none}
+  .ldp-head{display:flex;align-items:center;gap:8px;padding:10px 13px;border-bottom:1px solid var(--border)}
+  .ldp-title{font-weight:700;font-size:13px;flex:1}
+  .ldp-close{padding:2px 7px;font-size:12px;border-radius:6px}
+  .ldp-body{padding:11px 13px}
   .active-lanes{gap:10px;align-items:stretch;min-height:44px}
   .crew-empty{border:1px dashed var(--border);border-radius:10px;padding:10px 13px;font-size:12px;width:100%;text-align:center}
   .lane-card{border:1px solid var(--border);border-radius:11px;background:var(--panel);padding:0;min-width:300px;max-width:460px;flex:1 1 320px;font-size:11.5px;gap:0;overflow:hidden;box-shadow:var(--shadow-sm);transition:border-color .18s var(--ease),box-shadow .18s var(--ease),transform .18s var(--ease)}
@@ -648,6 +681,7 @@
   </div>
 </div>
 <div class="toast" id="toast"></div>
+<div id="lane-detail-panel" class="lane-detail-panel" hidden></div>
 
 <script>
 const $ = s => document.querySelector(s);
@@ -676,8 +710,15 @@ function _ensureMermaid(){
   if(typeof mermaid!=='undefined'){try{mermaid.initialize({startOnLoad:false,theme:'neutral',securityLevel:'loose'});}catch(_){}; _mermaidReady=true;}
 }
 let _mermaidSeq=0;
+let _tblSeq=0;
 function _mermaidFallbackHtml(code,parseErr){
   return `<pre class="mermaid-fallback">${esc(code)}</pre>`+(parseErr?'<div class="muted" style="font-size:10.5px">Diagram parse error</div>':'');
+}
+function statusPill(html){
+  return html.replace(/\b(DONE|done)\b/g,'<span class="st-pill st-done">DONE</span>')
+    .replace(/\b(BLOCKED|blocked)\b/g,'<span class="st-pill st-blocked">BLOCKED</span>')
+    .replace(/\b(RUNNING|running|ACTIVE|active)\b/g,'<span class="st-pill st-running">RUNNING</span>')
+    .replace(/\b(PENDING|pending)\b/g,'<span class="st-pill st-pending">PENDING</span>');
 }
 function renderMermaidBlock(code){
   _ensureMermaid();
@@ -734,6 +775,10 @@ function renderActionButtons(html){
 // ZERO raw JSON: strip action blocks & convert raw JSON to formatted events
 function md(src){
   let raw=stripShellNoise(src||'');
+  // Strip repetitive dispatch boilerplate (summarized to 1-liner)
+  raw=raw.replace(/Ran Claude CLI live for:[^\n]*/gi, '');
+  raw=raw.replace(/Monitor kick \[[^\]]+\]:[^\n]*/gi, '');
+  raw=raw.replace(/```action[\s\S]*?```/g,'');
   // Strip ```action {...}``` fenced blocks (internal dispatch, not user-facing)
   raw=raw.replace(/```action\s*[\s\S]*?```/g,'');
   // Strip ```<details>...</details>``` literal escapes — we handle <details> natively below
@@ -780,17 +825,25 @@ function md(src){
     };
     const flushTable=()=>{
       if(!tableRows.length)return;
-      const [hdr,sep,...body]=tableRows;
+      const isSep=r=>/^\|?[\s:\-]+(?:\|[\s:\-]*)*\|?$/.test(r.trim());
+      const nonSep=tableRows.filter(r=>!isSep(r));
+      if(!nonSep.length){tableRows=[];inTable=false;return;}
+      const [hdr,...body]=nonSep;
       const ths=hdr.split('|').filter((_,i,a)=>i>0&&i<a.length-1).map(c=>`<th>${inline(c.trim())}</th>`).join('');
       const trs=body.map(r=>{
         const cells=r.split('|').filter((_,i,a)=>i>0&&i<a.length-1).map(c=>{
-          // Replace literal <br> in table cells with real <br>
           const cellHtml=inline(c.trim()).replace(/&lt;br\s*\/?&gt;/gi,'<br>');
-          return`<td>${cellHtml}</td>`;
+          return`<td>${statusPill(cellHtml)}</td>`;
         }).join('');
         return`<tr>${cells}</tr>`;
       }).join('');
-      html+=`<table><thead><tr>${ths}</tr></thead><tbody>${trs}</tbody></table>`;
+      const tblId='tbl-'+(++_tblSeq);
+      const hasMany=body.length>5;
+      const visRows=hasMany?trs.split('</tr>').slice(0,5).join('</tr>')+(trs.split('</tr>')[4]?'</tr>':''):'';
+      const hiddenRows=hasMany?trs.split('</tr>').slice(5).join('</tr>')+(body.length>5?'</tr>':''):'';
+      const collapseBtn=hasMany?`<tr class="tbl-toggle-row"><td colspan="99"><button class="tbl-more-btn" onclick="toggleTableRows('${tblId}')">Show all ${body.length} rows ▼</button></td></tr>`:'';
+      const tbodyContent=hasMany?visRows+`<tbody id="${tblId}-more" hidden>${hiddenRows}</tbody>`+collapseBtn:trs;
+      html+=`<table class="chat-table"><thead><tr>${ths}</tr></thead><tbody>${tbodyContent}</tbody></table>`;
       tableRows=[];inTable=false;
     };
     let segHtml='';
@@ -804,7 +857,7 @@ function md(src){
         if(m){segHtml+=`<details><summary>${m[1]}</summary><div class="det-body">${m[2]}</div></details>`;}
         continue;
       }
-      const isTableRow=/^\|/.test(ln.trim());
+      const isTableRow=/^\|/.test(ln.trim())||/^[\s\-:]+(?:\|[\s\-:]*)+$/.test(ln.trim());
       if(isTableRow){if(inList){segHtml+='</ul>';inList=false;}inTable=true;tableRows.push(ln.trim());continue;}
       if(inTable){flushTable();}
       if(/^### /.test(ln)){if(inList){segHtml+='</ul>';inList=false;}segHtml+='<h3>'+inline(ln.slice(4))+'</h3>';continue;}
@@ -822,6 +875,14 @@ function md(src){
   return html;
 }
 
+window.toggleTableRows=(id)=>{
+  const more=document.getElementById(id+'-more');
+  const btn=more&&more.closest('table').querySelector('.tbl-more-btn');
+  if(!more)return;
+  const hidden=more.hidden;
+  more.hidden=!hidden;
+  if(btn)btn.textContent=hidden?'Show fewer ▲':'Show all '+more.querySelectorAll('tr').length+' more rows ▼';
+};
 window.handleActionBtn=async(spec,btn)=>{
   btn.disabled=true;
   try{
@@ -1020,10 +1081,24 @@ function scrollStreamBottom(smooth=true,force=false){
   if(!_STREAM_PIN)return;
   try{s.scrollTo({top:s.scrollHeight,behavior:smooth?'smooth':'auto'});}catch(_){s.scrollTop=s.scrollHeight;}
 }
+function buildFollowUpBtns(content){
+  const c=String(content||'').toLowerCase();
+  const btns=[`<button class="action-btn" onclick="sweepMonitor()">↻ Sweep Now</button>`];
+  if(AGENTS.length)btns.push(`<button class="action-btn" onclick="switchTab('agents')">● Inspect Runs</button>`);
+  if(c.includes('stuck')||c.includes('blocked')||c.includes('watchdog'))btns.push(`<button class="action-btn" onclick="switchTab('agents')">🔍 Inspect Stuck</button>`);
+  if(c.includes('train')||c.includes('deploy')||c.includes('batch'))btns.push(`<button class="action-btn" onclick="switchTab('train')">🚦 View Train</button>`);
+  if(c.includes('log')||c.includes('output')||c.includes('running'))btns.push(`<button class="action-btn" onclick="switchTab('agents')">📜 Open Logs</button>`);
+  if(c.includes('gate')||c.includes('approve')||c.includes('blocked'))btns.push(`<button class="action-btn" onclick="switchTab('handoffs')">✓ Approve Gate</button>`);
+  return`<div class="follow-up-btns">${btns.join('')}</div>`;
+}
 function renderStream(msgs){
-  $('#stream').innerHTML=msgs.map(m=>`<div class="msg ${m.role}">
-    <div class="who">${m.role==='user'?'You':'VOYAGE'}</div>
-    <div class="bubble">${md(m.content)}${cardHtml(m.card)}</div></div>`).join('')
+  $('#stream').innerHTML=msgs.map((m,idx)=>{
+    const isLast=idx===msgs.length-1;
+    const followUp=(m.role==='assistant'&&isLast)?buildFollowUpBtns(m.content):'';
+    return`<div class="msg ${m.role}">
+      <div class="who">${m.role==='user'?'You':'VOYAGE'}</div>
+      <div class="bubble">${md(m.content)}${cardHtml(m.card)}</div>${followUp}</div>`;
+  }).join('')
     ||'<div class="muted">Start the conversation — ask for status or dispatch a worker.</div>';
   _STREAM_PIN=true;
   scrollStreamBottom(true);
@@ -1500,59 +1575,108 @@ async function loadCrewStrip(){try{
   lanes.innerHTML=AGENTS.map(a=>{
     const rid=escAttr(a.run_id||'');
     const tid=escAttr(a.task_id||'');
-    const lock=(LOCKS||[]).find(l=>l.task_id===a.task_id);
-    const branch=lock?esc(lock.resource_key):'—';
     const stage=computeStage(a);
+    const logsOpen=OPEN_LOG_TASKS.has(a.task_id);
     const hops=_runHops(a);
     const isOpen=OPEN_LANES.has(a.run_id);
-    const logsOpen=OPEN_LOG_TASKS.has(a.task_id);
-    const stageHtml=`<div class="stage-pipeline" aria-label="Run stage progress">${stage.states.map((s,i)=>
-      `<div class="stage-step ${s}" title="${stage.stages[i]} — ${s}"><span class="stage-name">${stage.stages[i]}</span><span class="stage-bar"></span></div>`).join('')}</div>`;
+    const elapsed=Math.max(0,Math.floor(Date.now()/1000-_startEpoch(a.started_at)));
+    const lock=(LOCKS||[]).find(l=>l.task_id===a.task_id);
+    const branch=lock?esc(lock.resource_key):'—';
+    const stageHtml=`<div class="stage-pipeline">${stage.states.map((s,i)=>`<div class="stage-step ${s}" title="${stage.stages[i]} — ${s}"><span class="stage-name">${stage.stages[i]}</span><span class="stage-bar"></span></div>`).join('')}</div>`;
     const runnerOpts=((CFG&&CFG.runners)||[]).map(r=>r.id).filter(Boolean).map(id=>`<option value="${escAttr(id)}" ${id===a.runner_id?'selected':''}>${esc(id)}</option>`).join('');
-    return `<div class="lane-card ${isOpen?'open':''}" id="active-lane-${rid}" data-run-id="${rid}" data-started-at="${_startEpoch(a.started_at)}">
-      <div class="lane-head" onclick="if(!event.target.closest('button'))toggleLane('${rid}')">
-        <button class="lane-toggle" aria-expanded="${isOpen?'true':'false'}" aria-label="Expand run details" onclick="toggleLane('${rid}',this)">›</button>
-        <span class="avatar" title="${escAttr(a.member_name||'')}">${esc(initials(a.member_name||'?'))}</span>
-        <div class="lane-id">
-          <div class="lane-name">${esc(a.member_name||memberName(a.person_id)||'crew')}</div>
-          <div class="lane-sub">
-            <span class="lane-runner-badge">${esc(a.runner_id||'runner')}</span>
-            <span class="lane-stage-pill">${esc(stage.currentPhase||'—')}</span>
-            <span class="lane-hop" title="Auto-continuation hops">↻ hop ${hops}</span>
-          </div>
-        </div>
-        <span class="lane-elapsed num" id="lane-elapsed-${rid}">${fmtElapsed(Math.max(0,Math.floor(Date.now()/1000-_startEpoch(a.started_at))))}</span>
-        <button class="sm lane-logs-btn tc-logs-btn ${logsOpen?'on':''}" data-task-btn="${tid}" onclick="toggleTaskLogs('${tid}',this)">${logsOpen?'⏸ Live Logs':'📜 Live Logs'}</button>
+    const miniPill=`<span class="lane-mini ${isOpen?'active':''}" id="active-lane-${rid}" data-run-id="${rid}" data-started-at="${_startEpoch(a.started_at)}" onclick="openLaneDetail('${rid}')">
+    <span class="lm-dot${a.stuck?' stuck':''}" title="${a.stuck?'stuck':'active'}"></span>
+    <span class="avatar">${esc(initials(a.member_name||'?'))}</span>
+    <span class="lane-runner-badge">${esc(a.runner_id||'runner')}</span>
+    <span class="lane-stage-pill">${esc(stage.currentPhase||'—')}</span>
+    <span class="lane-elapsed lm-elapsed num" id="lane-elapsed-${rid}">${fmtElapsed(elapsed)}</span>
+  </span>`;
+    const fullCard=`<div class="lane-card ${isOpen?'open':''}" data-run-id="${rid}" data-started-at="${_startEpoch(a.started_at)}" style="display:none">
+    <div class="lane-head" onclick="if(!event.target.closest('button'))toggleLane('${rid}')">
+      <button class="lane-toggle" aria-expanded="${isOpen}" aria-label="Expand run details" onclick="toggleLane('${rid}',this)">›</button>
+      <span class="avatar">${esc(initials(a.member_name||'?'))}</span>
+      <div class="lane-id"><div class="lane-name">${esc(a.member_name||memberName(a.person_id)||'crew')}</div>
+        <div class="lane-sub"><span class="lane-runner-badge">${esc(a.runner_id||'runner')}</span><span class="lane-stage-pill">${esc(stage.currentPhase||'—')}</span><span class="lane-hop">↻ hop ${hops}</span></div>
       </div>
-      <div class="lane-body" aria-hidden="${isOpen?'false':'true'}"><div class="lane-body-inner">
-        ${stageHtml}
-        <div class="lane-meta">
-          <span class="lane-branch" title="Branch / scope">${branch}</span>
-          <span class="chip">${esc(a.task_id||'run')}</span>
-          <span class="muted">auto-continuation · hop ${hops}</span>
-        </div>
-        <div class="lane-actions">
-          <button class="sm lane-act" id="lane-steer-${rid}" onclick="toggleLaneSteer('${rid}')">Steer</button>
-          <button class="sm lane-act" id="lane-rekick-${rid}" onclick="rekickAgent('${rid}')">Re-kick</button>
-          <button class="sm lane-act" id="lane-switch-runner-${rid}" onclick="toggleLaneRunner('${rid}')">Switch Runner</button>
-          <button class="sm lane-act primary" id="btn-wave-${tid}" onclick="showWaveForm('${tid}')">+ Next Wave</button>
-        </div>
-        <div class="lane-steer-row" id="lane-steer-row-${rid}" hidden>
-          <input class="lane-steer-input" id="lane-steer-input-${rid}" aria-label="Nudge message" placeholder="Send a nudge to this run…" onkeydown="if(event.key==='Enter')sendLaneSteer('${rid}')">
-          <button class="sm primary" onclick="sendLaneSteer('${rid}')">Send</button>
-        </div>
-        <div class="lane-steer-row" id="lane-runner-row-${rid}" hidden>
-          <select class="lane-steer-input" id="lane-runner-select-${rid}" aria-label="Target runner">${runnerOpts||'<option value="">No runners configured</option>'}</select>
-          <button class="sm primary" onclick="sendLaneRunner('${rid}')">Switch</button>
-        </div>
-        <div id="task-log-drawer-${tid}" class="task-log-drawer" ${logsOpen?'':'hidden'}><div class="log-terminal" data-task-term="${tid}"><div class="lt-empty">Loading logs…</div></div></div>
-      </div></div>
-    </div>`;
-  }).join('')||'<span class="muted">No active runs</span>';
+      <span class="lane-elapsed num" id="lane-elapsed2-${rid}">${fmtElapsed(elapsed)}</span>
+      <button class="sm lane-logs-btn tc-logs-btn ${logsOpen?'on':''}" data-task-btn="${tid}" onclick="toggleTaskLogs('${tid}',this)">${logsOpen?'⏸ Live Logs':'📜 Live Logs'}</button>
+    </div>
+    <div class="lane-body" aria-hidden="${!isOpen}"><div class="lane-body-inner">
+      ${stageHtml}
+      <div class="lane-meta"><span class="lane-branch">${branch}</span><span class="chip">${esc(a.task_id||'run')}</span><span class="muted">hop ${hops}</span></div>
+      <div class="lane-actions">
+        <button class="sm lane-act" id="lane-steer-${rid}" onclick="toggleLaneSteer('${rid}')">Steer</button>
+        <button class="sm lane-act" id="lane-rekick-${rid}" onclick="rekickAgent('${rid}')">Re-kick</button>
+        <button class="sm lane-act" id="lane-switch-runner-${rid}" onclick="toggleLaneRunner('${rid}')">Switch Runner</button>
+        <button class="sm lane-act primary" id="btn-wave-${tid}" onclick="showWaveForm('${tid}')">+ Next Wave</button>
+      </div>
+      <div class="lane-steer-row" id="lane-steer-row-${rid}" hidden>
+        <input class="lane-steer-input" id="lane-steer-input-${rid}" aria-label="Nudge message" placeholder="Send a nudge to this run…" onkeydown="if(event.key==='Enter')sendLaneSteer('${rid}')">
+        <button class="sm primary" onclick="sendLaneSteer('${rid}')">Send</button>
+      </div>
+      <div class="lane-steer-row" id="lane-runner-row-${rid}" hidden>
+        <select class="lane-steer-input" id="lane-runner-select-${rid}" aria-label="Target runner">${runnerOpts||'<option value="">No runners configured</option>'}</select>
+        <button class="sm primary" onclick="sendLaneRunner('${rid}')">Switch</button>
+      </div>
+      <div id="task-log-drawer-${tid}" class="task-log-drawer" ${logsOpen?'':'hidden'}><div class="log-terminal" data-task-term="${tid}"><div class="lt-empty">Loading logs…</div></div></div>
+    </div></div>
+  </div>`;
+    return miniPill+fullCard;
+  }).join('')||'<div class="crew-empty muted">No active runs — dispatch from chat or wait for the next lane.</div>';
   renderStuckCards();
   renderBottleneckStrip();
   _resumeOpenTaskLogs();
 }catch(e){console.error('loadCrewStrip:',e);}}
+window.openLaneDetail=(rid)=>{
+  const a=AGENTS.find(x=>x.run_id===rid);
+  if(!a)return;
+  const tid=a.task_id||'';
+  const lock=(LOCKS||[]).find(l=>l.task_id===a.task_id);
+  const branch=lock?esc(lock.resource_key):'—';
+  const stage=computeStage(a);
+  const logsOpen=OPEN_LOG_TASKS.has(tid);
+  const hops=_runHops(a);
+  const stageHtml=`<div class="stage-pipeline">${stage.states.map((s,i)=>`<div class="stage-step ${s}" title="${stage.stages[i]} — ${s}"><span class="stage-name">${stage.stages[i]}</span><span class="stage-bar"></span></div>`).join('')}</div>`;
+  const runnerOpts=((CFG&&CFG.runners)||[]).map(r=>r.id).filter(Boolean).map(id=>`<option value="${escAttr(id)}" ${id===a.runner_id?'selected':''}>${esc(id)}</option>`).join('');
+  const panel=$('#lane-detail-panel');
+  if(!panel)return;
+  OPEN_LANES.add(rid);
+  panel.innerHTML=`<div class="ldp-head">
+    <span class="avatar">${esc(initials(a.member_name||'?'))}</span>
+    <div class="ldp-title">${esc(a.member_name||memberName(a.person_id)||'crew')}</div>
+    <span class="lane-runner-badge">${esc(a.runner_id||'runner')}</span>
+    <button class="ldp-close sm" onclick="closeLaneDetail()">✕</button>
+  </div>
+  <div class="ldp-body">
+    ${stageHtml}
+    <div class="lane-meta">
+      <span class="lane-branch" title="Branch / scope">${branch}</span>
+      <span class="chip">${esc(tid||'run')}</span>
+      <span class="muted">hop ${hops}</span>
+    </div>
+    <div class="lane-actions" style="margin-top:8px">
+      <button class="sm lane-act" onclick="toggleLaneSteer('${escAttr(rid)}')">Steer</button>
+      <button class="sm lane-act" onclick="rekickAgent('${escAttr(rid)}')">Re-kick</button>
+      <button class="sm lane-act" onclick="toggleLaneRunner('${escAttr(rid)}')">Switch Runner</button>
+      <button class="sm lane-act primary" onclick="showWaveForm('${escAttr(tid)}')">+ Next Wave</button>
+    </div>
+    <div class="lane-steer-row" id="lane-steer-row-${escAttr(rid)}" hidden>
+      <input class="lane-steer-input" id="lane-steer-input-${escAttr(rid)}" aria-label="Nudge message" placeholder="Send a nudge…" onkeydown="if(event.key==='Enter')sendLaneSteer('${escAttr(rid)}')">
+      <button class="sm primary" onclick="sendLaneSteer('${escAttr(rid)}')">Send</button>
+    </div>
+    <div class="lane-steer-row" id="lane-runner-row-${escAttr(rid)}" hidden>
+      <select class="lane-steer-input" id="lane-runner-select-${escAttr(rid)}">${runnerOpts||'<option>No runners</option>'}</select>
+      <button class="sm primary" onclick="sendLaneRunner('${escAttr(rid)}')">Switch</button>
+    </div>
+    <button class="sm tc-logs-btn ${logsOpen?'on':''} lane-logs-btn" data-task-btn="${escAttr(tid)}" onclick="toggleTaskLogs('${escAttr(tid)}',this)" style="margin-top:8px">${logsOpen?'⏸ Live Logs':'📜 Live Logs'}</button>
+    <div id="task-log-drawer-${escAttr(tid)}" class="task-log-drawer" ${logsOpen?'':'hidden'}><div class="log-terminal" data-task-term="${escAttr(tid)}"><div class="lt-empty">Loading logs…</div></div></div>
+  </div>`;
+  panel.hidden=false;
+  _resumeOpenTaskLogs();
+};
+window.closeLaneDetail=()=>{
+  const p=$('#lane-detail-panel');if(p)p.hidden=true;
+};
 function updateElapsedTimers(){
   document.querySelectorAll('[data-started-at]').forEach(el=>{
     const s=Math.floor(Date.now()/1000-parseFloat(el.dataset.startedAt||'0'));

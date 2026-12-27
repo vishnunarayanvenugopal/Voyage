@@ -7,7 +7,7 @@ program:
   navigator: "Vishnu"
   budget_usd: 200.0
   currency: USD
-  orchestrator_runner: aihub
+  orchestrator_runner: claude_cli
   orchestrator_timeout_s: 30
   tiering:
     plan_runner: aihub
@@ -34,28 +34,27 @@ runners:
     type: claude_cli
     bin: claude
     models:
-      opus: us.anthropic.claude-opus-4-5-20251101-v1:0
+      opus: claude-opus-4-8
       sonnet: claude-sonnet-4-6
-      haiku: haiku
+      haiku: claude-haiku-4-5
     model: haiku
     chat_model_alias: haiku
     cli_flags: [-p, --permission-mode, bypassPermissions, --output-format, stream-json]
     env:
-      CLAUDE_CONFIG_DIR: ~/.claude-team
       CLAUDE_CODE_USE_BEDROCK: "0"
     cost_category: llm
     enabled: true
   - id: opencode
-    label: "AIHub OpenCode CLI"
+    label: "OpenCode CLI"
     type: opencode_cli
     bin: opencode
     cost_category: llm
     enabled: true
     run_flags: [run, -m, "{model}", --format, json, --log-level, error]
     models:
-      coder: opencode/coder
-      reasoner: opencode/reasoner
-      chat: opencode/chat
+      coder: vendor/model/coder
+      reasoner: vendor/model/reasoner
+      chat: vendor/model/chat
     default_model: coder
     chat_model_alias: chat
   - id: helix_v1
@@ -67,11 +66,11 @@ runners:
     cost_category: llm
     enabled: true
   - id: aihub
-    label: "AIHub / OpenCode"
+    label: "OpenAI-Compatible Hub"
     type: openai_compatible
     base_url_env: AIHUB_BASE_URL
     api_key_env: AIHUB_API_KEY
-    model: opencode/chat
+    model: vendor/model/chat
     cost_category: llm
     enabled: true
   - id: bash
@@ -89,11 +88,11 @@ policy:
   allowed_branches: [develop, dev, staging]
   protected_branches: [main, master, production, prod]
   gate_required_for: [main, master, production, prod]
-  shim_dir: ~/.config/context_control_plane/command-shims
-  preflight_script: ./scripts/ensure_dev_kube.sh
+  shim_dir: /path/to/command-shims
+  preflight_script: /path/to/scripts/ensure_dev_kube.sh
   dev_branches: [develop, dev]
-  dev_namespaces: [service-isolation-test-dev, agentic-workspace]
-  protected_namespaces: [service-isolation-test, production]
+  dev_namespaces: [dev-namespace, agentic-workspace]
+  protected_namespaces: [staging-namespace, production]
   approval_env: {k8s: K8S_APPROVAL_REASON, git: GIT_APPROVAL_REASON}
   standing_dev_approval: true
   stall_patterns:
@@ -150,7 +149,7 @@ automations:
   - name: "Daily TA Brief Email"
     schedule: "30 9 * * 1-5"
     timezone: "Asia/Kolkata"
-    command: "cd ./scripts && bash run_all_daily_ta_audits.sh"
+    command: "cd /path/to/scripts && bash run_all_daily_ta_audits.sh"
     purpose: "Send daily technical audit brief via email"
     status: "active"
 
@@ -164,7 +163,7 @@ team:
   max_active_runs_per_member: 2
   auto_goal: true
   # Namespaces whose dispatch implies an exclusive singleton environment lease.
-  env_roll_namespaces: [service-isolation-test-dev, agentic-workspace]
+  env_roll_namespaces: [dev-namespace, agentic-workspace]
   # Dev-namespace release train + environment slot scheduler (all data).
   train:
     enabled: true
@@ -176,7 +175,7 @@ team:
     default_slot_capacity: 8
     verification_checks: [smoke]
     slots:
-      - {namespace: service-isolation-test-dev, cluster_ref: default, slot_kind: dev, capacity_units: 8}
+      - {namespace: dev-namespace, cluster_ref: default, slot_kind: dev, capacity_units: 8}
       - {namespace: agentic-workspace, cluster_ref: default, slot_kind: dev, capacity_units: 8}
 
 # Registered team members (person_id = member; project_id = team).

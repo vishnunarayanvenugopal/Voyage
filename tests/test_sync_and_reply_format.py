@@ -27,15 +27,15 @@ def _make_source(path: Path) -> None:
     c.executescript("""
     CREATE TABLE todos (
       id TEXT PRIMARY KEY, priority TEXT, category TEXT, title TEXT NOT NULL,
-      link TEXT, status TEXT, vishnu_acked INTEGER DEFAULT 0,
+      link TEXT, status TEXT, user_acked INTEGER DEFAULT 0,
       created_at TEXT, updated_at TEXT);
     CREATE TABLE agent_tasks (
       task_id TEXT PRIMARY KEY, track TEXT, status TEXT, whats_done TEXT,
-      whats_next TEXT, handoff_link TEXT, vishnu_acked INTEGER DEFAULT 0,
+      whats_next TEXT, handoff_link TEXT, user_acked INTEGER DEFAULT 0,
       updated_at TEXT);
     CREATE TABLE acks (
       ack_id TEXT PRIMARY KEY, deliverable TEXT NOT NULL, proof_link TEXT,
-      status TEXT, vishnu_acked INTEGER DEFAULT 0, created_at TEXT);
+      status TEXT, user_acked INTEGER DEFAULT 0, created_at TEXT);
     CREATE TABLE automations (
       id TEXT PRIMARY KEY, name TEXT, schedule TEXT, status TEXT,
       purpose TEXT);
@@ -60,7 +60,7 @@ def _make_source(path: Path) -> None:
         "INSERT INTO acks VALUES(?,?,?,?,?,?)",
         [("ACK-1", "Deliverable one", "https://example.test/1",
           "AWAITING_ACK", 0, "2026-12-24T03:00:00Z"),
-         ("ACK-2", "Deliverable two", "", "AWAITING VISHNU ACK", 0,
+         ("ACK-2", "Deliverable two", "", "AWAITING USER ACK", 0,
           "2026-12-24T03:01:00Z"),
          ("ACK-3", "Already acked", "", "ACKED", 1, "2026-12-24T03:02:00Z")])
     c.execute("INSERT INTO automations VALUES(?,?,?,?,?)",
@@ -118,7 +118,7 @@ def test_sync_never_deletes_destination_rows(tmp_path):
     # Remove a row in source and ack another -> sync must not delete anything.
     c = sqlite3.connect(src)
     c.execute("DELETE FROM todos WHERE id='TODO-A'")
-    c.execute("UPDATE acks SET vishnu_acked=1 WHERE ack_id='ACK-1'")
+    c.execute("UPDATE acks SET user_acked=1 WHERE ack_id='ACK-1'")
     c.commit()
     c.close()
 

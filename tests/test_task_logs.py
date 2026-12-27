@@ -79,7 +79,7 @@ def test_task_logs_running_task_keeps_polling_signal(tmp_path):
     tid = _make_task(h, status="running")
     with h.conn() as c:
         rid = db.start_run(c, task_id=tid, track_id="track-x",
-                           runner_id="opencode", model="opencode/coder")
+                           runner_id="opencode", model="vendor/coder")
         db.add_event(c, run_id=rid, kind="line",
                      line="shell: echo hello", stream="stdout")
 
@@ -88,7 +88,7 @@ def test_task_logs_running_task_keeps_polling_signal(tmp_path):
     assert body["status"] == "running"
     assert body["running"] is True
     assert body["terminal"] is False
-    assert body["model"] == "opencode/coder"
+    assert body["model"] == "vendor/coder"
     assert any("shell: echo hello" in ln["text"] for ln in body["lines"])
 
 

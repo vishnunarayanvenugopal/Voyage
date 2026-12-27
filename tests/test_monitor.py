@@ -174,7 +174,7 @@ def test_monitor_never_kicks_kick_tasks(harness):
                        "Original task (task-orig): do work")
     with harness.conn() as c:
         db.record_handoff(c, task_id=tid, runner="opencode",
-                          summary="[AIHub OpenCode CLI] exit=1 model=opencode/coder",
+                          summary="[OpenCode CLI] exit=1 model=vendor/coder",
                           status="blocked")
     _run(harness, tid, started=_iso(now - 600), heartbeat=_iso(now - 400))
     res = harness.monitor.tick(now_ts=now)
@@ -191,7 +191,7 @@ def test_kicked_task_reroutes_failed_runner(harness):
         c.commit()
         db.record_handoff(
             c, task_id=tid, runner="opencode",
-            summary="[AIHub OpenCode CLI] exit=1 model=opencode/coder\n"
+            summary="[OpenCode CLI] exit=1 model=vendor/model/coder\n"
                     "Access token is missing",
             status="blocked")
     res = harness.monitor.tick()

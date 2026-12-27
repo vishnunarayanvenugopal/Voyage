@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 HTML_PATH = Path('director/static/index.html')
-NODE = 'node'
+NODE = '/usr/local/bin/node'
 
 
 def _html():
@@ -569,8 +569,8 @@ class TestV4SafetyAndSyntax:
     def test_no_banned_product_tokens(self):
         html = _html()
         forbidden = [r'\bATOM\b', r'\bSIT\b', r'\bQWM\b', r'\bHelix\b',
-                     r'\bAIHub\b', r'\bOpenCode\b', r'\bWARP\b',
-                     r'service-isolation']
+                     r'\bAIHub\b', r'\bOpenCode\b', r'\bWARP\b', r'\bamagi\b',
+                     r'\bblip[_-]?media\b', r'service-isolation']
         hits = []
         for pat in forbidden:
             rx = re.compile(pat, re.IGNORECASE)
@@ -649,6 +649,83 @@ console.log('ok');
             r = subprocess.run([_node_bin(), path], capture_output=True, timeout=15)
             assert r.returncode == 0, r.stderr.decode()[:2000]
             assert b'ok' in r.stdout
+        finally:
+            os.unlink(path)
+
+
+class TestV4UXPolish:
+    """Tests for VOYAGE v4 UX polish: table fix, lane rail, follow-up buttons."""
+
+    def test_table_separator_rows_never_rendered(self):
+        """flushTable must filter out separator rows before rendering headers."""
+        html = _html()
+        assert 'isSep' in html
+        assert 'nonSep' in html or 'filter(r=>' in html
+        flush = html[html.find('const flushTable='):html.find('const flushTable=')+1200]
+        assert 'isSep' in flush
+        assert '[hdr,...body]=nonSep' in flush or ('nonSep' in flush and '[hdr' in flush)
+
+    def test_no_separator_as_header_hdr_sep_body_pattern_gone(self):
+        """Old broken pattern [hdr,sep,...body]=tableRows must not exist."""
+        html = _html()
+        assert '[hdr,sep,...body]=tableRows' not in html
+
+    def test_table_full_width_css(self):
+        html = _html()
+        assert '.bubble .chat-table{width:100%' in html
+        assert 'overflow-wrap:anywhere' in html
+        assert 'chat-table' in html
+
+    def test_status_pill_badges_in_table(self):
+        html = _html()
+        assert 'statusPill' in html
+        assert 'st-pill' in html
+        assert '.st-pill{' in html
+        assert '.st-pill.st-done{' in html
+        assert '.st-pill.st-blocked{' in html
+
+    def test_collapsible_tables_gt5_rows(self):
+        html = _html()
+        assert 'tbl-more-btn' in html
+        assert 'toggleTableRows' in html
+        assert 'Show all' in html
+        assert '_tblSeq' in html
+
+    def test_follow_up_buttons_in_chat(self):
+        html = _html()
+        assert 'buildFollowUpBtns' in html
+        assert 'follow-up-btns' in html
+        assert '.follow-up-btns{' in html
+        fn = html[html.find('function buildFollowUpBtns'):html.find('function buildFollowUpBtns')+800]
+        assert 'switchTab' in fn
+        assert 'sweepMonitor' in fn
+
+    def test_lane_mini_pill_compact_rail(self):
+        html = _html()
+        assert 'lane-mini' in html
+        assert '.lane-mini{' in html
+        assert 'openLaneDetail' in html
+        assert 'lm-dot' in html
+        assert 'lm-elapsed' in html
+
+    def test_lane_detail_panel_dom_and_css(self):
+        html = _html()
+        assert 'id="lane-detail-panel"' in html
+        assert '.lane-detail-panel{' in html
+        assert 'closeLaneDetail' in html
+        assert 'ldp-head' in html
+        assert '.ldp-head{' in html
+
+    def test_node_check_still_passes(self):
+        import os, shutil, subprocess, tempfile
+        js = _extract_script(_html())
+        with tempfile.NamedTemporaryFile(mode='w', suffix='.js', delete=False) as f:
+            f.write(js)
+            path = f.name
+        try:
+            node = shutil.which('node') or 'node'
+            r = subprocess.run([node, '--check', path], capture_output=True, timeout=15)
+            assert r.returncode == 0, r.stderr.decode()[:2000]
         finally:
             os.unlink(path)
 

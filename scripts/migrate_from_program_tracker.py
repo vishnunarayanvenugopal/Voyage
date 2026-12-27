@@ -51,7 +51,7 @@ def migrate(legacy_path: str, dry_run: bool = False) -> dict:
 
     if _has(src, "todos"):
         for r in src.execute("SELECT * FROM todos").fetchall():
-            if r["vishnu_acked"] or not _is_open(r["status"]):
+            if r["user_acked"] or not _is_open(r["status"]):
                 counts["skipped"] += 1
                 continue
             lid = f"mig-{r['id']}"
@@ -67,7 +67,7 @@ def migrate(legacy_path: str, dry_run: bool = False) -> dict:
 
     if _has(src, "agent_tasks"):
         for r in src.execute("SELECT * FROM agent_tasks").fetchall():
-            if r["vishnu_acked"] or not _is_open(r["status"]):
+            if r["user_acked"] or not _is_open(r["status"]):
                 counts["skipped"] += 1
                 continue
             lid = f"mig-{r['task_id']}"
@@ -87,7 +87,7 @@ def migrate(legacy_path: str, dry_run: bool = False) -> dict:
 
     if _has(src, "acks"):
         for r in src.execute("SELECT * FROM acks").fetchall():
-            if r["vishnu_acked"] or not _is_open(r["status"]):
+            if r["user_acked"] or not _is_open(r["status"]):
                 counts["skipped"] += 1
                 continue
             lid = f"mig-{r['ack_id']}"

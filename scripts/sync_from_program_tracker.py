@@ -121,7 +121,7 @@ def sync(source_path: str = DEFAULT_SOURCE, dest_path: str = DEFAULT_DEST,
         # ---- To-Dos ---------------------------------------------------------
         if _has(src, "todos"):
             for r in src.execute("SELECT * FROM todos ORDER BY id").fetchall():
-                if r["vishnu_acked"]:
+                if r["user_acked"]:
                     counts["skipped_source_acked"] += 1
                     continue
                 rid = f"mig-{r['id']}"
@@ -148,7 +148,7 @@ def sync(source_path: str = DEFAULT_SOURCE, dest_path: str = DEFAULT_DEST,
         if _has(src, "agent_tasks"):
             for r in src.execute(
                     "SELECT * FROM agent_tasks ORDER BY task_id").fetchall():
-                if r["vishnu_acked"]:
+                if r["user_acked"]:
                     counts["skipped_source_acked"] += 1
                     continue
                 rid = f"mig-{r['task_id']}"
@@ -181,7 +181,7 @@ def sync(source_path: str = DEFAULT_SOURCE, dest_path: str = DEFAULT_DEST,
         # ---- ACKs (unacked only) -------------------------------------------
         if _has(src, "acks"):
             for r in src.execute("SELECT * FROM acks ORDER BY ack_id").fetchall():
-                if r["vishnu_acked"]:
+                if r["user_acked"]:
                     counts["skipped_source_acked"] += 1
                     continue
                 rid = f"mig-{r['ack_id']}"
@@ -220,7 +220,7 @@ def sync(source_path: str = DEFAULT_SOURCE, dest_path: str = DEFAULT_DEST,
                 })
         if _has(src, "todos"):
             for r in src.execute(
-                    "SELECT * FROM todos WHERE vishnu_acked=0 ORDER BY id"
+                    "SELECT * FROM todos WHERE user_acked=0 ORDER BY id"
             ).fetchall():
                 if not _is_automation_todo(r):
                     continue
