@@ -16,8 +16,9 @@ def test_caps(cfg):
 
 def test_context_ceiling(cfg):
     g = gate(cfg)
-    assert g.check_context(39999).allowed
-    assert not g.check_context(40001).allowed
+    assert cfg["policy"]["context_ceiling_tokens"] == 25000
+    assert g.check_context(24999).allowed
+    assert not g.check_context(25001).allowed
 
 
 def test_protected_branch_requires_gate(cfg):

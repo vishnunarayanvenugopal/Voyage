@@ -133,7 +133,8 @@ def test_shadow_fallback_preamble_when_config_missing(harness):
 
 def test_chat_mode_shadow_auto_dispatch_launches_bg_run(harness):
     seen = []
-    _stub_live(harness, "claude_cli", seen=seen)
+    for rid in harness.registry.ids():
+        _stub_live(harness, rid, seen=seen)
     s, body = harness.route("POST", "/api/chat", {
         "content": "improve coverage", "mode": "shadow", "auto_dispatch": True})
     assert s == 200 and body["ok"] and body["mode"] == "shadow"

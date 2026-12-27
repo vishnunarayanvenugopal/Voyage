@@ -1,5 +1,7 @@
 """Unit tests for GET /api/topology — agent topology tree & data-flow star map."""
 import os
+from pathlib import Path
+
 import pytest
 
 os.environ.setdefault("CAPTAIN_DISABLE_LIVE", "1")
@@ -123,3 +125,127 @@ class TestTopologyEndpoint:
                         and e["flow_type"] == "prompt"]
         assert len(prompt_edges) == 1
         assert prompt_edges[0]["count"] >= 1
+
+
+class TestTopologyDedicatedPage:
+    """Tests for the dedicated /topology page and topology-page-btn."""
+
+    def test_server_serves_topology_path(self):
+        """server.py Handler must serve index.html on GET /topology."""
+        src = Path('director/server.py').read_text()
+        assert '"/topology"' in src or "'/topology'" in src, \
+            "server.py must route GET /topology to index.html"
+
+    def test_topology_page_btn_in_header(self):
+        """#topology-page-btn must exist in the HTML header."""
+        html = Path('director/static/index.html').read_text()
+        assert 'id="topology-page-btn"' in html
+
+    def test_topology_page_btn_href_topology(self):
+        """#topology-page-btn must navigate to /topology."""
+        html = Path('director/static/index.html').read_text()
+        assert "href='/topology'" in html or 'href="/topology"' in html or \
+               "location.href='/topology'" in html or 'location.href="/topology"' in html or \
+               "location.href='/?view=topology'" in html or 'location.href="/?view=topology"' in html
+
+    def test_topology_page_btn_near_monitor_sweep(self):
+        """topology-page-btn must appear close to monitor-sweep in the header."""
+        html = Path('director/static/index.html').read_text()
+        mspos = html.find('id="monitor-sweep"')
+        tppos = html.find('id="topology-page-btn"')
+        assert mspos >= 0, "#monitor-sweep not found"
+        assert tppos >= 0, "#topology-page-btn not found"
+        assert tppos > mspos, "topology-page-btn must come after monitor-sweep"
+        assert tppos - mspos < 300, "topology-page-btn must be close to monitor-sweep"
+
+    def test_topology_hero_hidden_on_main_page(self):
+        """JS must detect IS_TOPO_PAGE and hide #topology-hero on the main board."""
+        html = Path('director/static/index.html').read_text()
+        assert 'IS_TOPO_PAGE' in html, "IS_TOPO_PAGE variable not found"
+        assert "pathname==='/topology'" in html or "pathname === '/topology'" in html, \
+            "pathname check for /topology not found"
+
+    def test_topology_page_back_button(self):
+        """Topology page mode must render a '← Back to Board' link."""
+        html = Path('director/static/index.html').read_text()
+        assert '← Back to Board' in html, "Back to Board link not found"
+
+    def test_topology_page_tree_star_toggle(self):
+        """Topology page must have Tree and Star toggle buttons."""
+        html = Path('director/static/index.html').read_text()
+        assert 'heroTopoView' in html, "heroTopoView function not found"
+        assert 'topo-tree-btn' in html or 'heroTopoView' in html, \
+            "Tree/Star toggle for topology page not found"
+
+    def test_topology_page_hides_crew_strip_and_grid(self):
+        """CSS must hide #crew-strip and #grid on the topology page."""
+        html = Path('director/static/index.html').read_text()
+        assert 'topo-page #crew-strip' in html or '.topo-page .topo-hero' in html, \
+            "topo-page CSS not found"
+
+    def test_topology_page_btn_label_updates_dynamically(self):
+        """loadTopologyHero must update topology-page-btn label after data loads."""
+        html = Path('director/static/index.html').read_text()
+        assert 'topology-page-btn' in html
+        assert 'nsz' in html or 'nodes.length' in html, \
+            "node count not referenced for btn label update"
+
+
+class TestCrossRunnerModelAliasSanitization:
+    """Tests for model_alias sanitization when cooldown reroutes between runners."""
+
+    def test_sanitize_model_alias_method_exists(self, tmp_path):
+        """Harness must have _sanitize_model_alias method."""
+        h = Harness(db_path=str(tmp_path / 't.db'))
+        assert hasattr(h, '_sanitize_model_alias'), \
+            "_sanitize_model_alias method not found on Harness"
+
+    def test_sanitize_model_alias_none_input(self, tmp_path):
+        """_sanitize_model_alias(runner, None) must return None."""
+        h = Harness(db_path=str(tmp_path / 't.db'))
+        runner_ids = list(h.registry.ids())
+        if not runner_ids:
+            pytest.skip("No runners configured")
+        result = h._sanitize_model_alias(runner_ids[0], None)
+        assert result is None
+
+    def test_sanitize_model_alias_incompatible_returns_none(self, tmp_path):
+        """_sanitize_model_alias must return None for an alias not in the runner's models."""
+        h = Harness(db_path=str(tmp_path / 't.db'))
+        runner_ids = list(h.registry.ids())
+        if not runner_ids:
+            pytest.skip("No runners configured")
+        fake_alias = "__nonexistent_model_alias_xyz999__"
+        result = h._sanitize_model_alias(runner_ids[0], fake_alias)
+        assert result is None, f"Expected None for incompatible alias, got {result!r}"
+
+    def test_sanitize_model_alias_compatible_preserved(self, tmp_path):
+        """_sanitize_model_alias must preserve a valid alias present in the runner's models."""
+        h = Harness(db_path=str(tmp_path / 't.db'))
+        runner_ids = list(h.registry.ids())
+        if not runner_ids:
+            pytest.skip("No runners configured")
+        for rid in runner_ids:
+            models = h.registry.get(rid).spec.get("models") or {}
+            if models:
+                alias = next(iter(models))
+                result = h._sanitize_model_alias(rid, alias)
+                assert result == alias, \
+                    f"Valid alias {alias!r} should be preserved for runner {rid!r}"
+                return
+        pytest.skip("No runner has a models map")
+
+    def test_sanitize_model_alias_no_models_map_returns_none(self, tmp_path):
+        """_sanitize_model_alias must return None when target runner has no models map."""
+        h = Harness(db_path=str(tmp_path / 't.db'))
+        runner_ids = list(h.registry.ids())
+        if not runner_ids:
+            pytest.skip("No runners configured")
+        for rid in runner_ids:
+            models = h.registry.get(rid).spec.get("models") or {}
+            if not models:
+                result = h._sanitize_model_alias(rid, "sonnet")
+                assert result is None, \
+                    "Runner with no models map should return None for any alias"
+                return
+        pytest.skip("All runners have models maps")

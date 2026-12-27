@@ -3,8 +3,6 @@ import json
 import sqlite3
 from pathlib import Path
 
-import pytest
-
 from director import context_rag
 from director.app import Harness
 from director.context_loader import assemble
@@ -107,7 +105,7 @@ def test_track_filtered_retrieval_excludes_other_tracks(tmp_path):
         assert all(c["kind"] == "runbook" for c in kind_res["chunks"])
 
 
-def test_token_budget_cap_and_40k_ceiling(tmp_path):
+def test_token_budget_cap_and_25k_ceiling(tmp_path):
     root = _pack(tmp_path)
     h = _harness(tmp_path, root)
     with h.conn() as c:
@@ -116,8 +114,8 @@ def test_token_budget_cap_and_40k_ceiling(tmp_path):
         assert tiny["budget"] == 25
         huge = context_rag.retrieve(c, "canary rollout", token_budget=10**9,
                                     top_k=10)
-        assert huge["budget"] == context_rag.MAX_CONTEXT_TOKENS == 40_000
-        assert huge["tokens"] <= 40_000
+        assert huge["budget"] == context_rag.MAX_CONTEXT_TOKENS == 25_000
+        assert huge["tokens"] <= 25_000
 
 
 def test_l3_wired_and_shed_first_under_ceiling(tmp_path):
@@ -127,7 +125,7 @@ def test_l3_wired_and_shed_first_under_ceiling(tmp_path):
     assert "[L3 retrieved]" in ctx.text
     assert "canary" in ctx.text.lower()
     assert ctx.within_ceiling
-    assert ctx.tokens <= 40_000
+    assert ctx.tokens <= 25_000
     # under ceiling pressure L3 is shed before older turns are dropped
     turns = [{"role": "user", "content": "x" * 800} for _ in range(2)]
     tight = assemble(h, "canary rollout checklist status", recent_turns=turns,
@@ -149,7 +147,6 @@ def test_get_search_endpoint_and_validation(tmp_path):
     assert s2 == 400
 
 
-@pytest.mark.skip(reason="team-context/ not included in public export")
 def test_default_team_context_pack_exists_and_retrieves(tmp_path):
     root = REPO_ROOT / "team-context"
     manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
@@ -162,4 +159,4 @@ def test_default_team_context_pack_exists_and_retrieves(tmp_path):
     s2, res = h.route("POST", "/api/context/query",
                       {"query": "context budget ceiling shedding", "top_k": 3})
     assert s2 == 200 and res["chunks"]
-    assert res["tokens"] <= 40_000
+    assert res["tokens"] <= 25_000

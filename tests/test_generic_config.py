@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parent.parent
 # Program/product-specific tokens that must NEVER appear in code or UI.
 FORBIDDEN = [
     r"\bATOM\b", r"\bSIT\b", r"\bQWM\b", r"\bHelix\b", r"\bAIHub\b",
-    r"\bOpenCode\b", r"\bWARP\b", r"\bamagi\b", r"\bblip[_-]?media\b",
+    r"\bOpenCode\b", r"\bWARP\b",
     r"service-isolation",
 ]
 

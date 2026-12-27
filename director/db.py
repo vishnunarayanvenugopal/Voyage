@@ -172,9 +172,11 @@ CREATE TABLE IF NOT EXISTS locks (
     kind            TEXT NOT NULL,
     owner_person_id TEXT NOT NULL,
     task_id         TEXT,
+    run_id          TEXT,
     project_id      TEXT NOT NULL DEFAULT '',
     acquired_at     TEXT NOT NULL,
-    expires_at      TEXT NOT NULL
+    expires_at      TEXT NOT NULL,
+    renewed_at      TEXT
 );
 CREATE TABLE IF NOT EXISTS assignments (
     id                   TEXT PRIMARY KEY,
@@ -220,7 +222,113 @@ CREATE TABLE IF NOT EXISTS decisions (
     topic       TEXT NOT NULL,
     decision    TEXT NOT NULL,
     status      TEXT DEFAULT 'open',
+    person_id   TEXT,
+    project_id  TEXT,
     created_at  TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS env_slots (
+    id              TEXT PRIMARY KEY,
+    project_id      TEXT NOT NULL DEFAULT '',
+    namespace       TEXT NOT NULL,
+    cluster_ref     TEXT DEFAULT '',
+    slot_kind       TEXT DEFAULT 'dev',
+    capacity_units  INTEGER DEFAULT 1,
+    used_units      INTEGER DEFAULT 0,
+    enabled         INTEGER DEFAULT 1,
+    updated_at      TEXT NOT NULL,
+    UNIQUE(project_id, namespace)
+);
+CREATE TABLE IF NOT EXISTS release_trains (
+    id            TEXT PRIMARY KEY,
+    project_id    TEXT NOT NULL DEFAULT '',
+    namespace     TEXT NOT NULL,
+    window_start  TEXT,
+    window_end    TEXT,
+    status        TEXT DEFAULT 'queued',
+    batch_no      INTEGER DEFAULT 1,
+    build_ref     TEXT,
+    deploy_ref    TEXT,
+    reason        TEXT,
+    created_at    TEXT NOT NULL,
+    finished_at   TEXT
+);
+CREATE TABLE IF NOT EXISTS train_items (
+    id            TEXT PRIMARY KEY,
+    train_id      TEXT NOT NULL,
+    project_id    TEXT NOT NULL DEFAULT '',
+    namespace     TEXT NOT NULL,
+    pr_ref        TEXT,
+    task_id       TEXT,
+    track_id      TEXT,
+    requested_by  TEXT,
+    scope_json    TEXT DEFAULT '[]',
+    units         INTEGER DEFAULT 1,
+    status        TEXT DEFAULT 'queued',
+    position      INTEGER DEFAULT 0,
+    note          TEXT DEFAULT '',
+    created_at    TEXT NOT NULL,
+    updated_at    TEXT
+);
+CREATE TABLE IF NOT EXISTS deploy_verifications (
+    id            TEXT PRIMARY KEY,
+    train_id      TEXT NOT NULL,
+    check_name    TEXT NOT NULL,
+    command_ref   TEXT,
+    expected      TEXT,
+    observed      TEXT,
+    passed        INTEGER DEFAULT 0,
+    run_id        TEXT,
+    created_at    TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS goals (
+    id                        TEXT PRIMARY KEY,
+    project_id                TEXT DEFAULT '',
+    track_id                  TEXT,
+    sub_track_id              TEXT,
+    title                     TEXT,
+    direction                 TEXT,
+    acceptance_criteria_json  TEXT DEFAULT '[]',
+    status                    TEXT DEFAULT 'active',
+    created_by                TEXT,
+    wave_index                INTEGER DEFAULT 0,
+    max_waves                 INTEGER DEFAULT 6,
+    max_continuations         INTEGER DEFAULT 3,
+    max_turns_total           INTEGER DEFAULT 0,
+    max_cost_usd              REAL DEFAULT 0,
+    cost_used_usd             REAL DEFAULT 0,
+    turns_used                INTEGER DEFAULT 0,
+    current_stage             TEXT DEFAULT 'implement',
+    runner                    TEXT,
+    branch                    TEXT,
+    namespace                 TEXT,
+    scope_json                TEXT DEFAULT '[]',
+    created_at                TEXT NOT NULL,
+    updated_at                TEXT NOT NULL,
+    closed_at                 TEXT
+);
+CREATE TABLE IF NOT EXISTS goal_checkpoints (
+    id          TEXT PRIMARY KEY,
+    goal_id     TEXT NOT NULL,
+    task_id     TEXT,
+    run_id      TEXT,
+    seq         INTEGER DEFAULT 0,
+    kind        TEXT DEFAULT 'handoff',
+    summary     TEXT,
+    state_json  TEXT DEFAULT '{}',
+    created_at  TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS escalations (
+    id            TEXT PRIMARY KEY,
+    goal_id       TEXT,
+    task_id       TEXT,
+    kind          TEXT DEFAULT 'hard_gate',
+    question      TEXT,
+    options_json  TEXT DEFAULT '[]',
+    status        TEXT DEFAULT 'open',
+    answer        TEXT,
+    answered_by   TEXT,
+    created_at    TEXT NOT NULL,
+    answered_at   TEXT
 );
 """
 
@@ -254,13 +362,127 @@ def connect(path: str | Path | None = None) -> sqlite3.Connection:
 def init_db(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA)
     _migrate_scope(conn)
+    _migrate_v2(conn)
+    # Idempotent: fold any duplicate chat threads per (person_id, project_id)
+    # into one canonical thread so history is never lost.
+    consolidate_threads_per_user_project(conn)
     conn.commit()
+
+
+def _migrate_v2(conn: sqlite3.Connection) -> None:
+    """Additive migrations for leases/goals/train columns + unique lease index."""
+    lcols = {r["name"] for r in conn.execute("PRAGMA table_info(locks)").fetchall()}
+    for col, ddl in (("run_id", "TEXT"), ("renewed_at", "TEXT")):
+        if col not in lcols:
+            conn.execute(f"ALTER TABLE locks ADD COLUMN {col} {ddl}")
+    tcols = {r["name"] for r in conn.execute("PRAGMA table_info(tasks)").fetchall()}
+    for col, ddl in (("branch", "TEXT"), ("namespace", "TEXT"), ("mode", "TEXT"),
+                     ("scope_json", "TEXT DEFAULT '[]'"), ("goal_id", "TEXT"),
+                     ("segment_index", "INTEGER DEFAULT 0")):
+        if col not in tcols:
+            conn.execute(f"ALTER TABLE tasks ADD COLUMN {col} {ddl}")
+    icols = {r["name"] for r in conn.execute("PRAGMA table_info(train_items)").fetchall()}
+    if "note" not in icols:
+        conn.execute("ALTER TABLE train_items ADD COLUMN note TEXT DEFAULT ''")
+    # Collapse legacy duplicate exact-key leases before enforcing uniqueness.
+    try:
+        conn.execute(
+            "DELETE FROM locks WHERE id NOT IN ("
+            "SELECT MAX(id) FROM locks GROUP BY project_id, resource_key)")
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_locks_project_resource "
+            "ON locks(project_id, resource_key)")
+    except sqlite3.OperationalError:
+        pass
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_goal_checkpoints_goal "
+        "ON goal_checkpoints(goal_id, seq)")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_train_items_train "
+        "ON train_items(train_id, position)")
+    conn.commit()
+
+
+def consolidate_threads_per_user_project(conn: sqlite3.Connection) -> int:
+    """Fold duplicate chat threads per (person_id, project_id) scope.
+
+    The earliest thread (by created_at, then rowid) is the canonical thread.
+    Every message from later duplicates is re-pointed to it, preserving
+    chronological order, and the now-empty duplicates are deleted. Idempotent:
+    a second call on an already-consolidated DB is a no-op. Returns the number
+    of duplicate threads removed.
+    """
+    rows = conn.execute(
+        "SELECT rowid AS _rowid, id, person_id, project_id, created_at, "
+        "updated_at FROM chat_threads "
+        "ORDER BY COALESCE(created_at,'') ASC, rowid ASC").fetchall()
+    groups: dict[tuple[str, str], list[sqlite3.Row]] = {}
+    for row in rows:
+        key = (row["person_id"] or "local", row["project_id"] or "")
+        groups.setdefault(key, []).append(row)
+    removed = 0
+    for threads in groups.values():
+        if len(threads) <= 1:
+            continue
+        canonical = threads[0]
+        canonical_id = canonical["id"]
+        max_updated = str(canonical["updated_at"] or "")
+        for dup in threads[1:]:
+            dup_id = dup["id"]
+            conn.execute(
+                "UPDATE chat_messages SET thread_id=? WHERE thread_id=?",
+                (canonical_id, dup_id))
+            left = conn.execute(
+                "SELECT COUNT(*) n FROM chat_messages WHERE thread_id=?",
+                (dup_id,)).fetchone()["n"]
+            if left == 0:
+                conn.execute("DELETE FROM chat_threads WHERE id=?", (dup_id,))
+                removed += 1
+            dup_updated = str(dup["updated_at"] or "")
+            if dup_updated > max_updated:
+                max_updated = dup_updated
+        if max_updated:
+            conn.execute(
+                "UPDATE chat_threads SET updated_at=? WHERE id=?",
+                (max_updated, canonical_id))
+    conn.commit()
+    return removed
+
+
+def get_or_create_project_thread(conn: sqlite3.Connection,
+                                 person_id: str | None,
+                                 project_id: str | None,
+                                 *, title: str = "New thread") -> str:
+    """Return the single canonical chat thread for (person, project).
+
+    Scope uses COALESCE(person_id,'local') and COALESCE(project_id,'') so
+    legacy NULL / '' values map onto the same canonical thread. Consolidates
+    any pre-existing duplicates first; creates a thread only if none exists.
+    """
+    consolidate_threads_per_user_project(conn)
+    p_key = person_id or "local"
+    q_key = project_id or ""
+    row = conn.execute(
+        "SELECT id FROM chat_threads "
+        "WHERE COALESCE(person_id,'local')=? AND COALESCE(project_id,'')=? "
+        "ORDER BY COALESCE(created_at,'') ASC, rowid ASC LIMIT 1",
+        (p_key, q_key)).fetchone()
+    if row:
+        return row["id"]
+    tid = gen_id("th")
+    ts = now()
+    conn.execute(
+        "INSERT INTO chat_threads(id,title,person_id,project_id,created_at,"
+        "updated_at) VALUES(?,?,?,?,?,?)",
+        (tid, title or "New thread", person_id, project_id, ts, ts))
+    conn.commit()
+    return tid
 
 
 def _migrate_scope(conn: sqlite3.Connection) -> None:
     """Add (person_id, project_id) scope columns to pre-scope databases."""
     for table in ("tracks", "tasks", "handoffs", "agent_runs",
-                  "cost_ledger", "chat_threads"):
+                  "cost_ledger", "chat_threads", "decisions"):
         cols = {r["name"] for r in conn.execute(
             f"PRAGMA table_info({table})").fetchall()}
         for col in ("person_id", "project_id"):
@@ -361,17 +583,21 @@ def delete_sub_track(conn, sub_track_id) -> None:
 
 def create_task(conn, *, track_id, sub_track_id, title, intent, runner,
                 status="running", person_id=None, project_id=None,
-                requires_gate=False, kick_count=0) -> str:
+                requires_gate=False, kick_count=0, branch="", namespace="",
+                mode="", scope_json="[]", goal_id=None, segment_index=0) -> str:
     tid = gen_id("task")
     ts = now()
+    scope_val = scope_json if isinstance(scope_json, str) else __import__("json").dumps(scope_json)
     conn.execute(
         "INSERT INTO tasks(id,track_id,sub_track_id,title,intent,runner,status,"
         "whats_done,whats_next,cost_usd,requires_gate,kick_count,person_id,"
-        "project_id,created_at,updated_at)"
-        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "project_id,branch,namespace,mode,scope_json,goal_id,segment_index,"
+        "created_at,updated_at)"
+        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (tid, track_id, sub_track_id, title, intent, runner, status, "", "", 0.0,
          1 if requires_gate else 0, int(kick_count or 0),
-         person_id, project_id, ts, ts),
+         person_id, project_id, branch or "", namespace or "", mode or "",
+         scope_val, goal_id, int(segment_index or 0), ts, ts),
     )
     conn.commit()
     return tid
@@ -511,7 +737,8 @@ def list_threads(conn, actor: str | None = None,
                  project_id: str | None = None) -> list[dict]:
     clauses, params = [], []
     if actor:
-        clauses.append("person_id=?"); params.append(actor)
+        # Own threads plus legacy/unscoped shared threads (person_id NULL).
+        clauses.append("(person_id=? OR person_id IS NULL)"); params.append(actor)
     if project_id:
         clauses.append("project_id IS ?"); params.append(project_id)
     where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
@@ -529,7 +756,8 @@ def get_messages(conn, thread_id, actor: str | None = None) -> list[dict]:
         if row and row["person_id"] and row["person_id"] != actor:
             return []
     for r in conn.execute(
-            "SELECT * FROM chat_messages WHERE thread_id=? ORDER BY created_at",
+            "SELECT * FROM chat_messages WHERE thread_id=? "
+            "ORDER BY created_at, rowid",
             (thread_id,)).fetchall():
         d = dict(r)
         d["card"] = _json.loads(d["card"]) if d["card"] else None
@@ -974,9 +1202,19 @@ def set_presence(conn, person_id, status="online", *, touch=True) -> dict | None
 
 # ---- team state: locks ----------------------------------------------------
 
+def _lock_now_iso(epoch: float | None = None) -> str:
+    epoch = time.time() if epoch is None else float(epoch)
+    secs = int(epoch)
+    ms = int(round((epoch - secs) * 1000))
+    if ms >= 1000:
+        secs += 1
+        ms -= 1000
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(secs)) + f".{ms:03d}Z"
+
+
 def expire_locks(conn, now_ts=None) -> int:
     cur = conn.execute("DELETE FROM locks WHERE expires_at <= ?",
-                       (now_ts or now(),))
+                       (now_ts or _lock_now_iso(),))
     conn.commit()
     return cur.rowcount
 
@@ -1002,20 +1240,23 @@ def get_active_lock(conn, resource_key, project_id=None) -> dict | None:
 
 
 def insert_lock(conn, *, resource_key, kind, owner_person_id, task_id=None,
-                project_id="", acquired_at, expires_at) -> dict:
+                project_id="", acquired_at, expires_at, run_id=None,
+                renewed_at=None) -> dict:
     conn.execute(
-        "INSERT INTO locks(resource_key,kind,owner_person_id,task_id,project_id,"
-        "acquired_at,expires_at) VALUES(?,?,?,?,?,?,?)",
-        (resource_key, kind, owner_person_id, task_id, project_id or "",
-         acquired_at, expires_at))
+        "INSERT INTO locks(resource_key,kind,owner_person_id,task_id,run_id,"
+        "project_id,acquired_at,expires_at,renewed_at) "
+        "VALUES(?,?,?,?,?,?,?,?,?)",
+        (resource_key, kind, owner_person_id, task_id, run_id, project_id or "",
+         acquired_at, expires_at, renewed_at or acquired_at))
     conn.commit()
     return get_active_lock(conn, resource_key, project_id) or {}
 
 
 def renew_lock(conn, resource_key, owner_person_id, *, expires_at,
-               project_id=None, acquired_at=None, task_id=None) -> int:
-    sets = ["expires_at=?"]
-    vals = [expires_at]
+               project_id=None, acquired_at=None, task_id=None,
+               renewed_at=None) -> int:
+    sets = ["expires_at=?", "renewed_at=?"]
+    vals = [expires_at, renewed_at or now()]
     if acquired_at is not None:
         sets.append("acquired_at=?"); vals.append(acquired_at)
     if task_id is not None:
@@ -1053,6 +1294,68 @@ def bind_lock_task(conn, resource_keys, task_id, *, project_id=None) -> int:
         n += cur.rowcount
     conn.commit()
     return n
+
+
+def bind_lock_run(conn, *, task_id=None, run_id=None, project_id=None) -> int:
+    """Attach a run_id (and optionally task_id) to leases held for a task."""
+    if not (task_id or run_id):
+        return 0
+    sets, vals = [], []
+    if run_id is not None:
+        sets.append("run_id=?"); vals.append(run_id)
+    if task_id is not None:
+        sets.append("task_id=?"); vals.append(task_id)
+    clauses, cvals = [], []
+    if task_id is not None:
+        clauses.append("task_id=?"); cvals.append(task_id)
+    if run_id is not None:
+        clauses.append("run_id=?"); cvals.append(run_id)
+    where = "(" + " OR ".join(clauses) + ")"
+    if project_id is not None and project_id != "__all__":
+        where += " AND project_id=?"
+        cvals.append(project_id or "")
+    cur = conn.execute(f"UPDATE locks SET {', '.join(sets)} WHERE {where}",
+                       [*vals, *cvals])
+    conn.commit()
+    return cur.rowcount
+
+
+def release_locks_for(conn, *, task_id=None, run_id=None, owner_person_id=None,
+                      project_id="__all__") -> int:
+    clauses, vals = [], []
+    if task_id is not None:
+        clauses.append("task_id=?"); vals.append(task_id)
+    if run_id is not None:
+        clauses.append("run_id=?"); vals.append(run_id)
+    if owner_person_id is not None:
+        clauses.append("owner_person_id=?"); vals.append(owner_person_id)
+    if not clauses:
+        return 0
+    where = "(" + " OR ".join(clauses) + ")"
+    if project_id != "__all__":
+        where += " AND project_id=?"
+        vals.append(project_id or "")
+    expire_locks(conn)
+    cur = conn.execute(f"DELETE FROM locks WHERE {where}", vals)
+    conn.commit()
+    return cur.rowcount
+
+
+def renew_locks_for_run(conn, run_id, *, ttl_s=900.0, now_ts=None,
+                        project_id="__all__") -> int:
+    """Heartbeat-renew every active lease bound to a live run."""
+    now_ts = time.time() if now_ts is None else float(now_ts)
+    now_ts_iso = _lock_now_iso(now_ts)
+    expires = _lock_now_iso(now_ts + float(ttl_s))
+    expire_locks(conn, now_ts_iso)
+    where, vals = "run_id=?", [run_id]
+    if project_id != "__all__":
+        where += " AND project_id=?"; vals.append(project_id or "")
+    cur = conn.execute(
+        f"UPDATE locks SET expires_at=?, renewed_at=? WHERE {where}",
+        [expires, now_ts_iso, *vals])
+    conn.commit()
+    return cur.rowcount
 
 
 # ---- team state: assignments ----------------------------------------------
@@ -1285,3 +1588,330 @@ def recent_open_decisions(conn, limit=10) -> list[dict]:
     return [dict(r) for r in conn.execute(
         "SELECT * FROM decisions WHERE status='open' "
         "ORDER BY created_at DESC LIMIT ?", (int(limit),)).fetchall()]
+
+
+# ---- durable goals / checkpoints / escalations ---------------------------
+
+def create_goal(conn, *, title="", direction="", track_id=None,
+                sub_track_id=None, project_id="", created_by="",
+                acceptance_criteria=None, max_waves=6, max_continuations=3,
+                runner="", branch="", namespace="", files=None,
+                created_at=None) -> str:
+    import json as _json
+    gid = gen_id("goal")
+    ts = created_at or now()
+    criteria = acceptance_criteria if isinstance(acceptance_criteria, list) else (
+        [acceptance_criteria] if acceptance_criteria else [])
+    scope = files if isinstance(files, list) else []
+    conn.execute(
+        "INSERT INTO goals(id,project_id,track_id,sub_track_id,title,direction,"
+        "acceptance_criteria_json,status,created_by,wave_index,max_waves,"
+        "max_continuations,current_stage,runner,branch,namespace,scope_json,"
+        "created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,0,?,?,?,?,?,?,?,?,?)",
+        (gid, project_id or "", track_id, sub_track_id, title or direction[:80],
+         direction or title, _json.dumps(criteria), "active", created_by or "",
+         int(max_waves or 6), int(max_continuations or 3), "implement",
+         runner or "", branch or "", namespace or "", _json.dumps(scope),
+         ts, ts))
+    conn.commit()
+    return gid
+
+
+def get_goal(conn, goal_id) -> dict | None:
+    if not goal_id:
+        return None
+    row = conn.execute("SELECT * FROM goals WHERE id=?", (goal_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def list_goals(conn, *, status=None, project_id=None, track_id=None,
+               limit=100) -> list[dict]:
+    clauses, params = [], []
+    if status:
+        clauses.append("status=?"); params.append(status)
+    if project_id:
+        clauses.append("project_id=?"); params.append(project_id)
+    if track_id:
+        clauses.append("track_id=?"); params.append(track_id)
+    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    params.append(int(limit))
+    return [dict(r) for r in conn.execute(
+        f"SELECT * FROM goals{where} ORDER BY created_at DESC, rowid DESC LIMIT ?",
+        params).fetchall()]
+
+
+def update_goal(conn, goal_id, **fields) -> None:
+    allowed = ("status", "wave_index", "current_stage", "cost_used_usd",
+               "turns_used", "closed_at", "max_continuations", "max_waves",
+               "runner", "branch", "namespace", "scope_json", "title",
+               "direction", "acceptance_criteria_json")
+    data = {k: v for k, v in fields.items() if k in allowed and v is not None}
+    if not data:
+        return
+    data["updated_at"] = now()
+    cols = ", ".join(f"{k}=?" for k in data)
+    conn.execute(f"UPDATE goals SET {cols} WHERE id=?",
+                 (*data.values(), goal_id))
+    conn.commit()
+
+
+def create_checkpoint(conn, *, goal_id, task_id=None, run_id=None,
+                      kind="handoff", summary="", state=None,
+                      created_at=None) -> str:
+    import json as _json
+    cid = gen_id("ckpt")
+    seq_row = conn.execute(
+        "SELECT COALESCE(MAX(seq), -1) + 1 AS n FROM goal_checkpoints "
+        "WHERE goal_id=?", (goal_id,)).fetchone()
+    seq = int(seq_row["n"] if seq_row else 0)
+    state_json = state if isinstance(state, str) else _json.dumps(state or {})
+    conn.execute(
+        "INSERT INTO goal_checkpoints(id,goal_id,task_id,run_id,seq,kind,"
+        "summary,state_json,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+        (cid, goal_id, task_id, run_id, seq, kind or "handoff",
+         summary or "", state_json, created_at or now()))
+    conn.commit()
+    return cid
+
+
+def list_checkpoints(conn, goal_id, *, limit=200) -> list[dict]:
+    return [dict(r) for r in conn.execute(
+        "SELECT * FROM goal_checkpoints WHERE goal_id=? "
+        "ORDER BY seq ASC, rowid ASC LIMIT ?", (goal_id, int(limit))).fetchall()]
+
+
+def latest_checkpoint(conn, goal_id) -> dict | None:
+    row = conn.execute(
+        "SELECT * FROM goal_checkpoints WHERE goal_id=? "
+        "ORDER BY seq DESC, rowid DESC LIMIT 1", (goal_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def count_goal_continuations(conn, goal_id) -> int:
+    row = conn.execute(
+        "SELECT COUNT(*) n FROM tasks WHERE goal_id=? AND segment_index > 0",
+        (goal_id,)).fetchone()
+    return int(row["n"] or 0) if row else 0
+
+
+def list_goal_tasks(conn, goal_id) -> list[dict]:
+    return [dict(r) for r in conn.execute(
+        "SELECT * FROM tasks WHERE goal_id=? "
+        "ORDER BY COALESCE(segment_index,0), created_at, rowid",
+        (goal_id,)).fetchall()]
+
+
+def create_escalation(conn, *, goal_id=None, task_id=None, kind="hard_gate",
+                      question="", options=None) -> str:
+    import json as _json
+    eid = gen_id("esc")
+    conn.execute(
+        "INSERT INTO escalations(id,goal_id,task_id,kind,question,options_json,"
+        "status,created_at) VALUES(?,?,?,?,?,?,?,?)",
+        (eid, goal_id, task_id, kind or "hard_gate", question or "",
+         _json.dumps(options or []), "open", now()))
+    conn.commit()
+    return eid
+
+
+def list_escalations(conn, *, goal_id=None, status=None,
+                     limit=100) -> list[dict]:
+    clauses, params = [], []
+    if goal_id:
+        clauses.append("goal_id=?"); params.append(goal_id)
+    if status:
+        clauses.append("status=?"); params.append(status)
+    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    params.append(int(limit))
+    return [dict(r) for r in conn.execute(
+        f"SELECT * FROM escalations{where} ORDER BY created_at DESC LIMIT ?",
+        params).fetchall()]
+
+
+def answer_escalation(conn, escalation_id, *, answer="", answered_by="") -> None:
+    conn.execute(
+        "UPDATE escalations SET status='answered', answer=?, answered_by=?, "
+        "answered_at=? WHERE id=? AND status='open'",
+        (answer or "", answered_by or "", now(), escalation_id))
+    conn.commit()
+
+
+# ---- release train DAOs ---------------------------------------------------
+
+def upsert_env_slot(conn, *, namespace, project_id="", cluster_ref="",
+                    slot_kind="dev", capacity_units=1, enabled=True) -> dict:
+    ts = now()
+    existing = conn.execute(
+        "SELECT * FROM env_slots WHERE project_id=? AND namespace=?",
+        (project_id or "", namespace)).fetchone()
+    if existing:
+        conn.execute(
+            "UPDATE env_slots SET cluster_ref=?, slot_kind=?, capacity_units=?, "
+            "enabled=?, updated_at=? WHERE id=?",
+            (cluster_ref or "", slot_kind or "dev", int(capacity_units or 1),
+             1 if enabled else 0, ts, existing["id"]))
+        sid = existing["id"]
+    else:
+        sid = gen_id("slot")
+        conn.execute(
+            "INSERT INTO env_slots(id,project_id,namespace,cluster_ref,slot_kind,"
+            "capacity_units,used_units,enabled,updated_at) "
+            "VALUES(?,?,?,?,?,?,0,?,?)",
+            (sid, project_id or "", namespace, cluster_ref or "",
+             slot_kind or "dev", int(capacity_units or 1),
+             1 if enabled else 0, ts))
+    conn.commit()
+    row = conn.execute("SELECT * FROM env_slots WHERE id=?", (sid,)).fetchone()
+    return dict(row)
+
+
+def list_env_slots(conn, project_id=None) -> list[dict]:
+    if project_id:
+        rows = conn.execute(
+            "SELECT * FROM env_slots WHERE project_id=? ORDER BY namespace",
+            (project_id,)).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT * FROM env_slots ORDER BY project_id, namespace").fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_env_slot(conn, namespace, project_id="") -> dict | None:
+    row = conn.execute(
+        "SELECT * FROM env_slots WHERE project_id=? AND namespace=?",
+        (project_id or "", namespace)).fetchone()
+    return dict(row) if row else None
+
+
+def update_env_slot(conn, slot_id, **fields) -> None:
+    allowed = ("capacity_units", "used_units", "enabled", "cluster_ref",
+               "slot_kind")
+    data = {k: v for k, v in fields.items() if k in allowed and v is not None}
+    if not data:
+        return
+    data["updated_at"] = now()
+    cols = ", ".join(f"{k}=?" for k in data)
+    conn.execute(f"UPDATE env_slots SET {cols} WHERE id=?",
+                 (*data.values(), slot_id))
+    conn.commit()
+
+
+def create_release_train(conn, *, project_id="", namespace, window_start=None,
+                         window_end=None, status="queued", batch_no=1) -> str:
+    rid = gen_id("train")
+    ts = now()
+    conn.execute(
+        "INSERT INTO release_trains(id,project_id,namespace,window_start,"
+        "window_end,status,batch_no,created_at) VALUES(?,?,?,?,?,?,?,?)",
+        (rid, project_id or "", namespace, window_start, window_end, status,
+         int(batch_no or 1), ts))
+    conn.commit()
+    return rid
+
+
+def get_release_train(conn, train_id) -> dict | None:
+    row = conn.execute("SELECT * FROM release_trains WHERE id=?",
+                       (train_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def list_release_trains(conn, *, project_id=None, status=None,
+                        limit=100) -> list[dict]:
+    clauses, params = [], []
+    if project_id:
+        clauses.append("project_id=?"); params.append(project_id)
+    if status:
+        clauses.append("status=?"); params.append(status)
+    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    params.append(int(limit))
+    return [dict(r) for r in conn.execute(
+        f"SELECT * FROM release_trains{where} "
+        "ORDER BY created_at DESC, rowid DESC LIMIT ?", params).fetchall()]
+
+
+def update_release_train(conn, train_id, **fields) -> None:
+    allowed = ("status", "window_start", "window_end", "batch_no", "build_ref",
+               "deploy_ref", "reason", "finished_at")
+    data = {k: v for k, v in fields.items() if k in allowed and v is not None}
+    if not data:
+        return
+    cols = ", ".join(f"{k}=?" for k in data)
+    conn.execute(f"UPDATE release_trains SET {cols} WHERE id=?",
+                 (*data.values(), train_id))
+    conn.commit()
+
+
+def create_train_item(conn, *, train_id, project_id="", namespace, pr_ref="",
+                      task_id=None, track_id=None, requested_by="",
+                      scope_json="[]", units=1, status="queued",
+                      position=0) -> str:
+    iid = gen_id("titem")
+    ts = now()
+    conn.execute(
+        "INSERT INTO train_items(id,train_id,project_id,namespace,pr_ref,task_id,"
+        "track_id,requested_by,scope_json,units,status,position,note,created_at,"
+        "updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (iid, train_id, project_id or "", namespace, pr_ref or "", task_id,
+         track_id, requested_by or "", scope_json or "[]", int(units or 1),
+         status or "queued", int(position or 0), "", ts, ts))
+    conn.commit()
+    return iid
+
+
+def list_train_items(conn, *, train_id=None, status=None, namespace=None,
+                     project_id=None, limit=500) -> list[dict]:
+    clauses, params = [], []
+    if train_id:
+        clauses.append("train_id=?"); params.append(train_id)
+    if status:
+        clauses.append("status=?"); params.append(status)
+    if namespace:
+        clauses.append("namespace=?"); params.append(namespace)
+    if project_id:
+        clauses.append("project_id=?"); params.append(project_id)
+    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    params.append(int(limit))
+    return [dict(r) for r in conn.execute(
+        f"SELECT * FROM train_items{where} "
+        "ORDER BY position ASC, created_at ASC, rowid ASC LIMIT ?",
+        params).fetchall()]
+
+
+def update_train_item(conn, item_id, **fields) -> None:
+    allowed = ("status", "train_id", "position", "units", "scope_json",
+               "note", "task_id")
+    data = {k: v for k, v in fields.items() if k in allowed and v is not None}
+    if not data:
+        return
+    data["updated_at"] = now()
+    cols = ", ".join(f"{k}=?" for k in data)
+    conn.execute(f"UPDATE train_items SET {cols} WHERE id=?",
+                 (*data.values(), item_id))
+    conn.commit()
+
+
+def create_deploy_verification(conn, *, train_id, check_name, command_ref="",
+                               expected="", observed="", passed=False,
+                               run_id=None) -> str:
+    vid = gen_id("ver")
+    conn.execute(
+        "INSERT INTO deploy_verifications(id,train_id,check_name,command_ref,"
+        "expected,observed,passed,run_id,created_at) "
+        "VALUES(?,?,?,?,?,?,?,?,?)",
+        (vid, train_id, check_name, command_ref or "", expected or "",
+         observed or "", 1 if passed else 0, run_id, now()))
+    conn.commit()
+    return vid
+
+
+def list_deploy_verifications(conn, *, train_id=None, limit=200) -> list[dict]:
+    if train_id:
+        rows = conn.execute(
+            "SELECT * FROM deploy_verifications WHERE train_id=? "
+            "ORDER BY created_at ASC, rowid ASC LIMIT ?",
+            (train_id, int(limit))).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT * FROM deploy_verifications ORDER BY created_at DESC, rowid DESC "
+            "LIMIT ?", (int(limit),)).fetchall()
+    return [dict(r) for r in rows]

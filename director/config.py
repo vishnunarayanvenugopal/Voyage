@@ -34,6 +34,27 @@ def person_dir(person_id: str, home: str | Path | None = None) -> Path:
 def load_config(path: str | Path | None = None) -> dict:
     p = Path(path) if path else config_path()
     data = _load_yaml(p)
+    # Unscoped load = L0 org baseline ⊕ program config so hard caps (e.g.
+    # context_ceiling_tokens <= 25k) and L0 safety patterns always apply.
+    if ORG_CONFIG.exists() and p.resolve() != ORG_CONFIG.resolve():
+        try:
+            l0 = _load_yaml(ORG_CONFIG)
+        except Exception:
+            l0 = {}
+        if l0:
+            base_policy = l0.get("policy", {}) or {}
+            if data.get("policy"):
+                # Program config may only tighten L0 numeric caps.
+                for k in CAP_KEYS:
+                    if k in data["policy"] and k in base_policy and \
+                            data["policy"][k] > base_policy[k]:
+                        # Clamp to the hard L0 baseline rather than crash boot.
+                        data["policy"][k] = base_policy[k]
+            merged = _deep_merge(l0, data)
+            pol = merged.setdefault("policy", {})
+            for k in ("secret_patterns", "blocked_command_patterns"):
+                pol[k] = _union(base_policy.get(k, []), pol.get(k, []))
+            data = merged
     _validate(data)
     return data
 

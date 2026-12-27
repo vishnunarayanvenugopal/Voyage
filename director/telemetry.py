@@ -387,6 +387,7 @@ class DBSink:
         self._durations: dict[str, float] = {}
         self.log_bytes = 0
         self.last_line = ""
+        self._last_lease_renew = 0.0
 
     # --- TelemetrySink protocol -----------------------------------------
     def on_start(self, *, runner_id=None, model=None, track_id=None,
@@ -424,6 +425,12 @@ class DBSink:
                 project_id=self.project_id)
             db.add_event(c, run_id=rid, kind="start",
                          line=f"{self.runner_id} ({self.model}) started")
+            if self.task_id:
+                try:
+                    db.bind_lock_run(c, task_id=self.task_id, run_id=rid,
+                                     project_id=getattr(self.h, "project_id", None))
+                except Exception:
+                    pass
         self.run_id = rid
         return rid
 
@@ -445,6 +452,15 @@ class DBSink:
         with self.h.conn() as c:
             db.heartbeat(c, run_id, last_line=summary, log_bytes=self.log_bytes,
                          stall_reason=stall)
+            # Heartbeat lease renewal: a healthy run never loses its leases.
+            if (now - self._last_lease_renew) >= 15.0:
+                team = ((getattr(self.h, "config", {}) or {}).get("team") or {})
+                try:
+                    ttl = float(team.get("lock_ttl_s", 900) or 900)
+                    db.renew_locks_for_run(c, run_id, ttl_s=ttl)
+                except Exception:
+                    pass
+                self._last_lease_renew = now
             if (now - self._last_event_ts) >= 0.25 or self._last_event_ts == 0.0:
                 db.add_event(c, run_id=run_id, kind="line", line=safe,
                              stream=stream, phase=self._current_phase)
@@ -486,6 +502,10 @@ class DBSink:
                               proof_link=pr_url or "")
             db.add_event(c, run_id=run_id, kind="finish",
                          line=f"exit={exit_code} outcome={outcome}")
+            try:
+                db.release_locks_for(c, run_id=run_id, project_id="__all__")
+            except Exception:
+                pass
         live_runs = getattr(self.h, "live_runs", None)
         if isinstance(live_runs, dict):
             live_runs.pop(run_id, None)

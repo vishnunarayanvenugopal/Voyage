@@ -125,24 +125,28 @@ def test_lock_ttl_expiry_and_project_isolation(harness):
 def test_dispatch_collision_blocks_second_member_on_branch(harness):
     base = {"intent": "edit module", "track_id": "track-coverage",
             "runner": "claude_cli", "branch": "develop"}
-    s1, d1 = harness.route("POST", "/api/dispatch", {**base, "actor": "member-a"})
-    assert s1 == 200 and d1["ok"]
+    # Simulate member-a's active run holding the branch lease.
+    with harness.conn() as c:
+        assert LockManager(c).acquire("member-a", "branch:develop",
+                                      kind="branch")["ok"]
     s2, d2 = harness.route("POST", "/api/dispatch", {**base, "actor": "member-b"})
     assert s2 == 200 and not d2["ok"] and d2["blocked"] is True
     assert d2["code"] == "lock_held" and d2["lock_held"] is True
     assert "member-a" in d2["reason"]
-    # Same member can keep working on the same branch.
+    # Same member can keep working on the same branch (renews then releases).
     s3, d3 = harness.route("POST", "/api/dispatch", {**base, "actor": "member-a"})
     assert s3 == 200 and d3["ok"]
+    # Dry-run completion auto-releases the lease.
+    with harness.conn() as c:
+        assert not any(lk["resource_key"] == "branch:develop"
+                       for lk in db.active_locks(c, harness.project_id or ""))
 
 
 def test_dispatch_env_roll_collision_even_on_different_branch(harness):
     ns = harness.config["policy"]["dev_namespaces"][0]
-    _, a = harness.route("POST", "/api/dispatch", {
-        "intent": "roll env", "track_id": "track-coverage",
-        "runner": "claude_cli", "branch": "member-a/roll", "namespace": ns,
-        "actor": "member-a"})
-    assert a["ok"]
+    with harness.conn() as c:
+        assert LockManager(c).acquire("member-a", f"env_roll:{ns}",
+                                      kind="env_roll")["ok"]
     _, b = harness.route("POST", "/api/dispatch", {
         "intent": "roll env", "track_id": "track-coverage",
         "runner": "claude_cli", "branch": "member-b/roll", "namespace": ns,
@@ -152,10 +156,9 @@ def test_dispatch_env_roll_collision_even_on_different_branch(harness):
 
 
 def test_lock_release_rbac_and_retry(harness):
-    _, d = harness.route("POST", "/api/dispatch", {
-        "intent": "edit module", "track_id": "track-coverage",
-        "runner": "claude_cli", "branch": "develop", "actor": "member-a"})
-    assert d["ok"]
+    with harness.conn() as c:
+        assert LockManager(c).acquire("member-a", "branch:develop",
+                                      kind="branch")["ok"]
     # A non-lead member cannot release someone else's lock.
     s, b = harness.route("POST", "/api/team/locks/release", {
         "resource_key": "branch:develop", "actor": "member-b"})

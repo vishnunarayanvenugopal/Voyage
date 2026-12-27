@@ -43,7 +43,8 @@ def _tool_list_tracks(h, **_):
 
 
 def _tool_query_db(h, table=None, track_id=None, limit=20, **_):
-    allowed = {"tasks", "handoffs", "tracks", "sub_tracks", "cost_ledger"}
+    allowed = {"tasks", "handoffs", "tracks", "sub_tracks", "cost_ledger",
+               "goals", "goal_checkpoints", "escalations", "context_chunks"}
     if table not in allowed:
         raise ToolError(f"table not allowed: {table!r} (allowed: {sorted(allowed)})")
     limit = max(1, min(int(limit), 200))
@@ -93,12 +94,27 @@ def _tool_read_handoff(h, handoff_id=None, task_id=None, **_):
     return dict(row)
 
 
+def _tool_write_checkpoint(h, goal_id=None, summary="", kind="handoff",
+                           state=None, task_id=None, run_id=None, **_):
+    from . import db
+    if not goal_id:
+        raise ToolError("write_checkpoint needs goal_id")
+    with h.conn() as c:
+        if db.get_goal(c, goal_id) is None:
+            raise ToolError(f"goal not found: {goal_id}")
+        cid = db.create_checkpoint(
+            c, goal_id=goal_id, task_id=task_id, run_id=run_id,
+            kind=kind or "handoff", summary=summary or "", state=state or {})
+    return {"ok": True, "checkpoint_id": cid, "goal_id": goal_id, "kind": kind}
+
+
 TOOLS = {
     "list_tracks": _tool_list_tracks,
     "query_db": _tool_query_db,
     "policy_check": _tool_policy_check,
     "dispatch_worker": _tool_dispatch_worker,
     "read_handoff": _tool_read_handoff,
+    "write_checkpoint": _tool_write_checkpoint,
 }
 
 # OpenAI-compatible function schemas (used only on the --live wire path).
@@ -278,7 +294,7 @@ class AgentLoop:
         self.baseline = baseline_tokens
         self.use_goldilocks = use_goldilocks
         p = harness.policy.p
-        self.ceiling = p.get("context_ceiling_tokens", 40000)
+        self.ceiling = min(int(p.get("context_ceiling_tokens", 25000)), 25_000)
         self.max_turns = p.get("max_turns", 8)
 
     def _goldilocks_seed(self, prompt):

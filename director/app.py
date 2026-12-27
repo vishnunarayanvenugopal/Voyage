@@ -14,7 +14,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import assign, context_rag, db, monitor, notify, telemetry
+from . import assign, context_rag, db, monitor, notify, telemetry, train
 from .config import load_config, load_scoped_config
 from .locks import LockManager, parse_resource
 from .policy import PolicyGate
@@ -39,6 +39,161 @@ DEFAULT_SHADOW_PREAMBLE = (
 
 def estimate_tokens(text: str) -> int:
     return max(1, len(text or "") // 4)  # ~4 chars/token heuristic
+
+
+def _clip_log(text, max_len: int = 300) -> str:
+    s = " ".join(str(text or "").split())
+    if len(s) <= max_len:
+        return s
+    return s[: max_len - 1].rstrip() + "…"
+
+
+def _tool_hint(inp) -> str:
+    if not isinstance(inp, dict):
+        return ""
+    for key in ("description", "command", "cmd", "filePath", "file_path",
+                "path", "pattern", "query", "url", "prompt"):
+        val = inp.get(key)
+        if isinstance(val, str) and val.strip():
+            return _clip_log(val, 240)
+    return ""
+
+
+def _format_stream_event(obj) -> list[str]:
+    """Turn a streamed JSON event object into clean human-readable lines."""
+    if isinstance(obj, list):
+        out = []
+        for item in obj:
+            out.extend(_format_stream_event(item))
+        return out
+    if not isinstance(obj, dict):
+        return []
+    etype = str(obj.get("type") or "").strip()
+    # part-based CLI stream events: {"part": {...}}
+    part = obj.get("part")
+    if isinstance(part, dict):
+        ptype = str(part.get("type") or "").replace("-", "_")
+        if ptype in ("step_start", "step_finish", "snapshot", "patch",
+                     "thinking", "reasoning"):
+            return []
+        if ptype in ("text", "error"):
+            val = part.get("text") or part.get("error") or ""
+            if isinstance(val, str) and val.strip():
+                prefix = "⚠ " if ptype == "error" else ""
+                return [prefix + _clip_log(val, 300)]
+            return []
+        if ptype == "tool":
+            name = part.get("tool") or part.get("name") or "tool"
+            state = (part.get("state")
+                     if isinstance(part.get("state"), dict) else {})
+            hint = _tool_hint(state.get("input") or part.get("input") or {})
+            line = f"⚙ {name}" + (f": {hint}" if hint else "")
+            status = str(state.get("status") or "").lower()
+            if status in ("error", "failed"):
+                err = state.get("error")
+                if isinstance(err, str) and err.strip():
+                    line += f" — {_clip_log(err, 160)}"
+            return [line]
+        val = part.get("text")
+        if isinstance(val, str) and val.strip():
+            return [_clip_log(val, 300)]
+        return []
+    if etype == "system":
+        subtype = str(obj.get("subtype") or "").strip()
+        if subtype == "task_started":
+            desc = _clip_log(obj.get("description") or "task", 240)
+            return [f"▶ started: {desc}"]
+        if subtype == "task_notification":
+            status = obj.get("status") or ""
+            summary = _clip_log(obj.get("summary") or "", 240)
+            return [f"✓ task {status}: {summary}" if summary
+                    else f"✓ task {status}"]
+        if subtype in ("init", "session_start"):
+            model = obj.get("model") or ""
+            return [f"● session started{f' ({model})' if model else ''}"]
+        if subtype == "thinking_tokens" or not subtype:
+            return []
+        return [f"· {subtype.replace('_', ' ')}"]
+    if etype == "assistant":
+        msg = obj.get("message") if isinstance(obj.get("message"), dict) else {}
+        content = msg.get("content")
+        out = []
+        if isinstance(content, str) and content.strip():
+            out.append(_clip_log(content, 300))
+        elif isinstance(content, list):
+            for block in content:
+                if not isinstance(block, dict):
+                    continue
+                btype = block.get("type")
+                if btype == "text":
+                    txt = block.get("text")
+                    if isinstance(txt, str) and txt.strip():
+                        out.append(_clip_log(txt, 300))
+                elif btype == "tool_use":
+                    name = block.get("name") or "tool"
+                    hint = _tool_hint(block.get("input") or {})
+                    out.append(f"⚙ {name}" + (f": {hint}" if hint else ""))
+        if not out:
+            txt = obj.get("text")
+            if isinstance(txt, str) and txt.strip():
+                out.append(_clip_log(txt, 300))
+        return out
+    if etype == "user":
+        msg = obj.get("message") if isinstance(obj.get("message"), dict) else {}
+        content = msg.get("content")
+        out = []
+        if isinstance(content, list):
+            for block in content:
+                if not isinstance(block, dict):
+                    continue
+                if block.get("type") == "tool_result":
+                    c = block.get("content")
+                    txt = c if isinstance(c, str) else ""
+                    if not txt and isinstance(c, list):
+                        txt = " ".join(
+                            str(x.get("text") or "") for x in c
+                            if isinstance(x, dict))
+                    txt = _clip_log(txt, 240)
+                    if txt:
+                        prefix = ("⚠ result" if block.get("is_error")
+                                  else "↳ result")
+                        out.append(f"{prefix}: {txt}")
+        return out
+    if etype == "result":
+        txt = obj.get("result") or obj.get("summary") or obj.get("subtype") or ""
+        return [f"✓ {_clip_log(txt, 280)}"] if str(txt).strip() else []
+    if etype == "rate_limit_event":
+        info = (obj.get("rate_limit_info")
+                if isinstance(obj.get("rate_limit_info"), dict) else {})
+        status = info.get("status") or "limited"
+        return [f"⚠ rate limit: {status}"]
+    if etype == "error":
+        err = obj.get("error") or obj.get("message") or "error"
+        if isinstance(err, dict):
+            err = err.get("message") or err.get("type") or "error"
+        return [f"⚠ error: {_clip_log(err, 260)}"]
+    # Generic JSON fallback: never emit raw JSON blobs.
+    summary = (telemetry.summarize_line(
+        json.dumps(obj, ensure_ascii=False), 240) or "").strip()
+    if (not summary or summary.startswith(("{", "["))
+            or summary.lower() in ("system", "step start", "step finish",
+                                   "unknown")):
+        return []
+    return [summary]
+
+
+def format_log_line(raw: str, max_len: int = 300) -> list[str]:
+    """Convert a raw agent log line into clean human-readable text(s)."""
+    s = (raw or "").strip()
+    if not s:
+        return []
+    if s[0] in "{[":
+        try:
+            obj = json.loads(s)
+        except Exception:
+            return []  # never surface raw/partial JSON blobs
+        return _format_stream_event(obj)
+    return [_clip_log(s, max_len)]
 
 
 def resolve_runner_model(spec: dict, alias: str | None = None) -> str:
@@ -92,9 +247,18 @@ class Harness:
                                person_id=person_id, project_id=project_id)
                 db.seed_members(c, self.config.get("members", []))
                 try:
+                    train.seed_slots(c, self.config, project_id)
+                except Exception:
+                    pass
+                try:
                     context_rag.sync(c, root=self.context_root)
                 except Exception:
                     pass  # context pack is optional; never block boot
+        # Boot reconciliation: resume interrupted goals from durable checkpoints.
+        try:
+            self.monitor.reconcile_orphans(enforce_in_tests=True)
+        except Exception:
+            pass
 
     def conn(self):
         return db.connect(self.db_path)
@@ -107,12 +271,44 @@ class Harness:
             default_ttl_s=team.get("lock_ttl_s", 900),
             env_roll_ttl_s=team.get("env_roll_ttl_s", 600))
 
+    @staticmethod
+    def _normalize_files(files, scope_json=None) -> list[str]:
+        raw = files
+        if raw is None and scope_json:
+            if isinstance(scope_json, str):
+                try:
+                    raw = json.loads(scope_json)
+                except Exception:
+                    raw = [s for s in scope_json.split(",") if s.strip()]
+            else:
+                raw = scope_json
+        if raw is None:
+            return []
+        if isinstance(raw, str):
+            raw = [s for s in re.split(r"[,\n]", raw)]
+        out = []
+        for item in raw:
+            val = str(item or "").strip()
+            if val and val not in out:
+                out.append(val)
+        return out[:64]
+
     def _dispatch_resource_keys(self, branch, namespace,
-                                env_roll=False) -> list[str]:
+                                env_roll=False, files=None,
+                                worktree="") -> list[str]:
         keys = []
         b = (branch or "").strip()
-        if b:
+        file_list = self._normalize_files(files)
+        if file_list:
+            # Footprint leases replace branch-wide mutexes: disjoint globs on
+            # the same shared branch proceed in parallel.
+            for f in file_list:
+                keys.append(f"file:{f}")
+        elif b:
             keys.append(f"branch:{b}")
+        wt = (worktree or "").strip()
+        if wt:
+            keys.append(f"worktree:{wt}")
         policy = self.config.get("policy") or {}
         team = self.config.get("team") or {}
         env_names = (set(policy.get("dev_namespaces") or [])
@@ -121,6 +317,144 @@ class Harness:
         if ns and (env_roll or ns in env_names or ns.endswith("-dev")):
             keys.append(f"env_roll:{ns}")
         return keys
+
+    def _wip_cap_blocked(self, c, actor, project_id=None) -> dict | None:
+        """Global + per-member WIP caps from config.team (0 = unlimited)."""
+        team = self.config.get("team") or {}
+        tpol = team.get("policy") or {}
+        mon = self.config.get("monitor") or {}
+        try:
+            max_total = int(team.get("max_total_active_runs")
+                            or tpol.get("max_total_active_runs")
+                            or mon.get("max_total_active_runs") or 0)
+            max_member = int(team.get("max_active_runs_per_member")
+                             or tpol.get("max_active_runs_per_member")
+                             or mon.get("max_active_runs_per_member") or 0)
+        except (TypeError, ValueError):
+            return None
+        if max_total <= 0 and max_member <= 0:
+            return None
+        rows = c.execute(
+            "SELECT person_id, task_id FROM agent_runs "
+            "WHERE finished_at IS NULL").fetchall()
+        wip = []
+        run_task_ids = set()
+        for r in rows:
+            pid = r["person_id"]
+            tid = r["task_id"]
+            if tid:
+                run_task_ids.add(tid)
+            if not pid and tid:
+                t = db.get_task(c, tid)
+                pid = (t or {}).get("person_id")
+            wip.append(pid)
+        # Also count active tasks that do not have a telemetry run row yet.
+        for t in c.execute(
+                "SELECT id, person_id FROM tasks "
+                "WHERE status IN ('running','pending')").fetchall():
+            if t["id"] in run_task_ids:
+                continue
+            wip.append(t["person_id"])
+        total = len(wip)
+        if max_total > 0 and total >= max_total:
+            return {
+                "ok": False, "blocked": True, "code": "wip_cap",
+                "reason": (f"global WIP cap reached: {total}/{max_total} "
+                           f"active runs"),
+                "limit": "max_total_active_runs", "active": total,
+                "cap": max_total,
+            }
+        if max_member > 0 and actor:
+            member = sum(1 for pid in wip if pid == actor)
+            if member >= max_member:
+                return {
+                    "ok": False, "blocked": True, "code": "wip_cap",
+                    "reason": (f"member WIP cap reached for {actor}: "
+                               f"{member}/{max_member} active runs"),
+                    "limit": "max_active_runs_per_member",
+                    "active": member, "cap": max_member,
+                }
+        return None
+
+    def _write_task_memory(self, c, *, task_id, run_id=None, track_id=None,
+                           title="", summary="", whats_done="", whats_next="",
+                           status="", runner="", person_id=None,
+                           project_id=None) -> None:
+        """Auto-compounding post-task handoff write-back into FTS5 memory."""
+        try:
+            context_rag.record_task_memory(
+                c, task_id=task_id, run_id=run_id, track_id=track_id or "",
+                person_id=person_id, project_id=project_id,
+                title=title or task_id, summary=summary or "",
+                whats_done=whats_done or "", whats_next=whats_next or "",
+                status=status or "", runner=runner or "",
+                redact=self.policy.redact)
+        except Exception:
+            pass
+
+    def _record_goal_checkpoint(self, c, *, task_id, run_id=None, status="",
+                                summary="", whats_done="", whats_next="",
+                                kind=None) -> None:
+        """Persist durable goal checkpoint / state for goal-linked tasks."""
+        try:
+            task = db.get_task(c, task_id)
+            if not task or not task.get("goal_id"):
+                return
+            goal_id = task["goal_id"]
+            goal = db.get_goal(c, goal_id)
+            if not goal:
+                return
+            ck = kind or ("kill" if status == "killed" else
+                          ("partial" if status in ("blocked", "failed") else "handoff"))
+            state = {
+                "status": status or "",
+                "whats_done": self.policy.redact(whats_done or ""),
+                "whats_next": self.policy.redact(whats_next or ""),
+                "files": self._normalize_files(None, task.get("scope_json")),
+                "segment_index": task.get("segment_index") or 0,
+            }
+            db.create_checkpoint(
+                c, goal_id=goal_id, task_id=task_id, run_id=run_id,
+                kind=ck, summary=self.policy.redact(summary or "")[:1200],
+                state=state)
+            seg = int(task.get("segment_index") or 0)
+            if status in ("done", "awaiting_ack") and seg == 0:
+                db.update_goal(c, goal_id, status="done",
+                               closed_at=db.now())
+            elif status in ("blocked", "failed"):
+                db.update_goal(c, goal_id, status="active")
+            elif seg > 0:
+                # A continuation segment finishing does not close the goal;
+                # the monitor/controller decides whether more work remains.
+                db.update_goal(c, goal_id, status="active")
+        except Exception:
+            pass
+
+    def _maybe_create_task_goal(self, c, *, title, intent, track_id,
+                                sub_track_id, runner, branch, namespace,
+                                files, created_by="") -> str | None:
+        """Attach a durable goal to top-level dispatches when configured."""
+        team = self.config.get("team") or {}
+        if not team.get("auto_goal", True):
+            return None
+        if "[MONITOR-KICK" in (intent or "").upper():
+            return None
+        mon = self.config.get("monitor") or {}
+        try:
+            max_cont = int(mon.get("max_continuations")
+                           or team.get("max_continuations") or 3)
+        except (TypeError, ValueError):
+            max_cont = 3
+        try:
+            return db.create_goal(
+                c, title=(title or intent or "Task")[:120], direction=intent or "",
+                track_id=track_id, sub_track_id=sub_track_id,
+                project_id=self.project_id or "", created_by=created_by or "",
+                max_waves=max_cont + 1, max_continuations=max_cont,
+                runner=runner or "", branch=branch or "", namespace=namespace or "",
+                files=files or [])
+        except Exception:
+            return None
 
     def _gate_kind(self, branch, namespace) -> str:
         p = self.config.get("policy") or {}
@@ -153,6 +487,10 @@ class Harness:
         if vet.conflict:
             out["conflict"] = vet.conflict
             out["conflicts"] = [vet.conflict]
+            held = vet.conflict.get("owner_person_id")
+            if held:
+                out["held_by"] = held
+            out["lock"] = vet.conflict
         return out
 
     @staticmethod
@@ -227,6 +565,16 @@ class Harness:
             enriched = enriched + f"\n\n--- Mandatory Rules ---\n{mandatory_rules.strip()}"
         return enriched
 
+    def _sanitize_model_alias(self, runner: str, model_alias) -> None:
+        """Return None if model_alias is incompatible with the target runner's models map."""
+        if not model_alias:
+            return model_alias
+        try:
+            target_models = self.registry.get(runner).spec.get("models") or {}
+        except Exception:
+            return None
+        return model_alias if model_alias in target_models else None
+
     def _default_worker_runner(self) -> str:
         tier = (self.config.get("program") or {}).get("tiering") or {}
         pick = tier.get("worker_runner")
@@ -256,23 +604,32 @@ class Harness:
     def dispatch(self, *, intent, track_id, sub_track_id=None, runner,
                  branch="", dry_run=True, thread_id=None, namespace="",
                  model_alias=None, approval_reason="", async_bg=False,
-                 mode="", actor=None, env_roll=False) -> dict:
+                 mode="", actor=None, env_roll=False, files=None,
+                 worktree="", goal_id=None, segment_index=None,
+                 approved=False) -> dict:
         effective_mode = mode if mode in VALID_MODES else (
             "dry_run" if dry_run else "live")
         if effective_mode in ("live", "shadow"):
+            runner, _old = self.monitor.reroute_if_cooldown(runner)
+            if _old is not None:
+                model_alias = self._sanitize_model_alias(runner, model_alias)
             if not async_bg:
                 return _run_sync(self.dispatch_live(
                     intent=intent, track_id=track_id, sub_track_id=sub_track_id,
                     runner=runner, branch=branch, thread_id=thread_id,
                     namespace=namespace, model_alias=model_alias,
                     approval_reason=approval_reason, mode=effective_mode,
-                    actor=actor, env_roll=env_roll))
+                    actor=actor, env_roll=env_roll, files=files,
+                    worktree=worktree, goal_id=goal_id,
+                    segment_index=segment_index, approved=approved))
             return self._dispatch_bg(
                 intent=intent, track_id=track_id, sub_track_id=sub_track_id,
                 runner=runner, branch=branch, thread_id=thread_id,
                 namespace=namespace, model_alias=model_alias,
                 approval_reason=approval_reason, mode=effective_mode,
-                actor=actor, env_roll=env_roll)
+                actor=actor, env_roll=env_roll, files=files,
+                worktree=worktree, goal_id=goal_id,
+                segment_index=segment_index, approved=approved)
         intent = (intent or "").strip()
         if not intent:
             raise ValueError("intent is required")
@@ -282,9 +639,14 @@ class Harness:
         actor = actor or self.person_id
         est = estimate_tokens(intent)
         cred_ref = self.registry.get(runner).spec.get("cred_ref")
+        file_list = self._normalize_files(files)
         with self.conn() as c:
             lm = self._lock_manager(c)
-            resources = self._dispatch_resource_keys(branch, namespace, env_roll)
+            wip = self._wip_cap_blocked(c, actor)
+            if wip and not approved:
+                return wip
+            resources = self._dispatch_resource_keys(
+                branch, namespace, env_roll, file_list, worktree)
             vet = self.policy.vet_dispatch(
                 branch=branch, namespace=namespace, est_tokens=est, est_cost=0.0,
                 person_id=self.person_id, project_id=self.project_id,
@@ -292,70 +654,165 @@ class Harness:
                 lock_resources=resources, lock_project_id=self.project_id)
             if not vet.allowed:
                 return self._blocked_dispatch(vet)
+            gate_blocked = bool(vet.requires_gate and not approved)
             gate_kind = (self._gate_kind(branch, namespace)
-                         if vet.requires_gate else "")
+                         if gate_blocked else "")
             gate_reason = (self._format_gate_reason(gate_kind, vet.reason)
-                           if vet.requires_gate else "")
+                           if gate_blocked else "")
+            title = intent if len(intent) <= 80 else intent[:77] + "..."
+            task_id = None
+            if gate_blocked:
+                if not goal_id:
+                    goal_id = self._maybe_create_task_goal(
+                        c, title=title, intent=intent, track_id=track_id,
+                        sub_track_id=sub_track_id, runner=runner, branch=branch,
+                        namespace=namespace, files=file_list,
+                        created_by=actor or "")
+                task_id = db.create_task(
+                    c, track_id=track_id, sub_track_id=sub_track_id,
+                    title=title, intent=intent, runner=runner,
+                    status="blocked", person_id=actor or self.person_id,
+                    project_id=self.project_id, requires_gate=True,
+                    branch=branch, namespace=namespace, mode="dry_run",
+                    scope_json=json.dumps(file_list), goal_id=goal_id,
+                    segment_index=int(segment_index or 0))
+
+            if gate_blocked:
+                # Gate-blocked dispatches never hold resource leases.
+                ho = Handoff(
+                    runner=runner, status="blocked",
+                    summary=f"[{runner}] gate required: {gate_reason}",
+                    whats_done="Nothing executed (gate required).",
+                    whats_next="Approve the gate to proceed.",
+                    requires_gate=True)
+                summary = self.policy.redact(ho.summary)
+                hid = db.record_handoff(
+                    c, task_id=task_id, runner=runner, summary=summary,
+                    status="blocked", person_id=actor or self.person_id,
+                    project_id=self.project_id, gate_kind=gate_kind)
+                db.update_task(c, task_id, status="blocked",
+                               whats_done=ho.whats_done,
+                               whats_next=ho.whats_next,
+                               requires_gate=1)
+                if goal_id:
+                    db.create_escalation(
+                        c, goal_id=goal_id, task_id=task_id, kind="hard_gate",
+                        question=gate_reason or "gate approval required")
+                result = {
+                    "ok": True, "task_id": task_id, "handoff_id": hid,
+                    "status": "blocked", "requires_gate": True,
+                    "gate_reason": gate_reason, "gate_kind": gate_kind,
+                    "summary": summary, "mode": "dry_run", "async_bg": False,
+                }
+                if thread_id:
+                    card = {"kind": "dispatch", "runner": runner,
+                            "track_id": track_id, "status": "blocked",
+                            "requires_gate": True,
+                            "gate_reason": gate_reason, "task_id": task_id,
+                            "handoff_id": hid, "summary": summary}
+                    db.add_message(c, thread_id=thread_id, role="assistant",
+                                   content=self._dispatch_blurb(result),
+                                   card=card)
+                return result
+
             lock_res = self._acquire_dispatch_locks(lm, actor, resources)
             if not lock_res.get("ok"):
                 return self._blocked_dispatch_lock(lock_res)
-
-            status = "blocked" if vet.requires_gate else "running"
-            title = intent if len(intent) <= 80 else intent[:77] + "..."
-            task_id = db.create_task(
-                c, track_id=track_id, sub_track_id=sub_track_id, title=title,
-                intent=intent, runner=runner, status=status,
-                person_id=actor or self.person_id,
-                project_id=self.project_id,
-                requires_gate=bool(vet.requires_gate))
             lock_keys = [lk["resource_key"]
                          for lk in lock_res.get("locks") or []]
+            if not goal_id:
+                goal_id = self._maybe_create_task_goal(
+                    c, title=title, intent=intent, track_id=track_id,
+                    sub_track_id=sub_track_id, runner=runner, branch=branch,
+                    namespace=namespace, files=file_list, created_by=actor or "")
+            task_id = db.create_task(
+                c, track_id=track_id, sub_track_id=sub_track_id, title=title,
+                intent=intent, runner=runner, status="running",
+                person_id=actor or self.person_id,
+                project_id=self.project_id, requires_gate=False,
+                branch=branch, namespace=namespace, mode="dry_run",
+                scope_json=json.dumps(file_list), goal_id=goal_id,
+                segment_index=int(segment_index or 0))
             if lock_keys:
                 db.bind_lock_task(c, lock_keys, task_id,
                                   project_id=self.project_id)
+            try:
+                r = self.registry.get(runner)
+                ho = r.run(intent=intent, track=track_id,
+                           sub_track=sub_track_id or "", dry_run=dry_run)
+                summary = self.policy.redact(ho.summary)
+                self._note_runner_quota(runner, summary, ho)
+                hid = db.record_handoff(c, task_id=task_id, runner=runner,
+                                        summary=summary, status=ho.status,
+                                        person_id=actor or self.person_id,
+                                        project_id=self.project_id,
+                                        gate_kind="")
+                db.record_cost(c, task_id=task_id, runner=runner,
+                               category=ho.category, model=ho.model,
+                               tokens_in=est, tokens_out=0,
+                               cost_usd=ho.cost_usd,
+                               person_id=actor or self.person_id,
+                               project_id=self.project_id, track_id=track_id)
+                task_status = ho.status
+                db.update_task(c, task_id, status=task_status,
+                               whats_done=ho.whats_done,
+                               whats_next=ho.whats_next,
+                               requires_gate=0)
+                self._write_task_memory(
+                    c, task_id=task_id, track_id=track_id, title=title,
+                    summary=summary, whats_done=ho.whats_done,
+                    whats_next=ho.whats_next, status=task_status,
+                    runner=runner, person_id=actor, project_id=self.project_id)
+                self._record_goal_checkpoint(
+                    c, task_id=task_id, status=task_status, summary=summary,
+                    whats_done=ho.whats_done, whats_next=ho.whats_next)
+                result = {
+                    "ok": True,
+                    "task_id": task_id,
+                    "handoff_id": hid,
+                    "status": task_status,
+                    "requires_gate": ho.requires_gate,
+                    "gate_reason": "", "gate_kind": "",
+                    "summary": summary,
+                    "mode": "dry_run",
+                    "async_bg": False,
+                    "goal_id": goal_id,
+                }
+                if thread_id:
+                    card = {"kind": "dispatch", "runner": runner,
+                            "track_id": track_id,
+                            "status": task_status,
+                            "requires_gate": ho.requires_gate,
+                            "gate_reason": "", "task_id": task_id,
+                            "handoff_id": hid, "summary": summary}
+                    db.add_message(c, thread_id=thread_id, role="assistant",
+                                   content=self._dispatch_blurb(result),
+                                   card=card)
+                return result
+            finally:
+                # Auto-release leases on finish / error / dry-run exit.
+                if lock_keys:
+                    try:
+                        db.release_locks_for(c, task_id=task_id,
+                                             project_id="__all__")
+                    except Exception:
+                        try:
+                            lm.release_many(actor, lock_keys, force=True,
+                                            project_id=self.project_id)
+                        except Exception:
+                            pass
 
-            r = self.registry.get(runner)
-            ho = r.run(intent=intent, track=track_id,
-                       sub_track=sub_track_id or "", dry_run=dry_run)
-            if vet.requires_gate:
-                ho.requires_gate = True
-                ho.status = "blocked"
-
-            summary = self.policy.redact(ho.summary)
-            hid = db.record_handoff(c, task_id=task_id, runner=runner,
-                                    summary=summary, status=ho.status,
-                                    person_id=actor or self.person_id,
-                                    project_id=self.project_id,
-                                    gate_kind=gate_kind)
-            db.record_cost(c, task_id=task_id, runner=runner,
-                           category=ho.category, model=ho.model,
-                           tokens_in=est, tokens_out=0, cost_usd=ho.cost_usd,
-                           person_id=actor or self.person_id,
-                           project_id=self.project_id, track_id=track_id)
-            task_status = "blocked" if vet.requires_gate else ho.status
-            db.update_task(c, task_id, status=task_status,
-                           whats_done=ho.whats_done, whats_next=ho.whats_next,
-                           requires_gate=1 if ho.requires_gate else 0)
-            result = {
-                "ok": True,
-                "task_id": task_id,
-                "handoff_id": hid,
-                "status": task_status,
-                "requires_gate": ho.requires_gate,
-                "gate_reason": gate_reason,
-                "gate_kind": gate_kind,
-                "summary": summary,
-                "mode": "dry_run",
-                "async_bg": False,
-            }
-            if thread_id:
-                card = {"kind": "dispatch", "runner": runner, "track_id": track_id,
-                        "status": task_status, "requires_gate": ho.requires_gate,
-                        "gate_reason": result["gate_reason"], "task_id": task_id,
-                        "handoff_id": hid, "summary": summary}
-                db.add_message(c, thread_id=thread_id, role="assistant",
-                               content=self._dispatch_blurb(result), card=card)
-            return result
+    def _note_runner_quota(self, runner, summary, handoff=None) -> None:
+        """Put a runner on cooldown when its handoff reports quota exhaustion."""
+        try:
+            extra = " ".join(str(x or "") for x in (
+                getattr(handoff, "whats_done", ""),
+                getattr(handoff, "whats_next", "")))
+            self.monitor._scan_quota_cooldown(
+                handoff={"runner": runner, "summary": summary},
+                extra_text=extra)
+        except Exception:
+            pass
 
     def _shadow_preamble(self, run_id) -> str:
         """Shadow-mode worker preamble from config, with a generic fallback."""
@@ -366,7 +823,8 @@ class Harness:
     def _dispatch_bg(self, *, intent, track_id, sub_track_id=None, runner,
                      branch="", thread_id=None, namespace="", model_alias=None,
                      approval_reason="", mode="live", actor=None,
-                     env_roll=False) -> dict:
+                     env_roll=False, files=None, worktree="", goal_id=None,
+                     segment_index=None, approved=False) -> dict:
         """Non-blocking live/shadow dispatch: register the run, return at once,
         finish the worker on a daemon thread."""
         intent = (intent or "").strip()
@@ -374,15 +832,23 @@ class Harness:
             raise ValueError("intent is required")
         if runner not in self.registry.ids():
             raise ValueError(f"unknown runner: {runner}")
+        runner, _old = self.monitor.reroute_if_cooldown(runner)
+        if _old is not None:
+            model_alias = self._sanitize_model_alias(runner, model_alias)
 
         actor = actor or self.person_id
         est = estimate_tokens(intent)
         r = self.registry.get(runner)
         cred_ref = r.spec.get("cred_ref")
+        file_list = self._normalize_files(files)
         lock_keys = []
         with self.conn() as c:
             lm = self._lock_manager(c)
-            resources = self._dispatch_resource_keys(branch, namespace, env_roll)
+            wip = self._wip_cap_blocked(c, actor)
+            if wip and not approved:
+                return wip
+            resources = self._dispatch_resource_keys(
+                branch, namespace, env_roll, file_list, worktree)
             vet = self.policy.vet_dispatch(
                 branch=branch, namespace=namespace, est_tokens=est, est_cost=0.0,
                 person_id=self.person_id, project_id=self.project_id,
@@ -390,20 +856,21 @@ class Harness:
                 lock_resources=resources, lock_project_id=self.project_id)
             if not vet.allowed:
                 return self._blocked_dispatch(vet)
-            if not vet.requires_gate:
+            if not vet.requires_gate or approved:
                 lock_res = self._acquire_dispatch_locks(lm, actor, resources)
                 if not lock_res.get("ok"):
                     return self._blocked_dispatch_lock(lock_res)
                 lock_keys = [lk["resource_key"]
                              for lk in lock_res.get("locks") or []]
-        if vet.requires_gate:
+        if vet.requires_gate and not approved:
             # Gate decisions are handled immediately (identical to sync path).
             return _run_sync(self.dispatch_live(
                 intent=intent, track_id=track_id, sub_track_id=sub_track_id,
                 runner=runner, branch=branch, thread_id=thread_id,
                 namespace=namespace, model_alias=model_alias,
                 approval_reason=approval_reason, mode=mode, actor=actor,
-                env_roll=env_roll))
+                env_roll=env_roll, files=file_list, worktree=worktree,
+                goal_id=goal_id, segment_index=segment_index, approved=False))
 
         policy = self.config.get("policy", {})
         if (not approval_reason and policy.get("standing_dev_approval")
@@ -413,24 +880,47 @@ class Harness:
                                f"namespace={namespace}")
 
         title = intent if len(intent) <= 80 else intent[:77] + "..."
-        with self.conn() as c:
-            task_id = db.create_task(
-                c, track_id=track_id, sub_track_id=sub_track_id, title=title,
-                intent=intent, runner=runner, status="running",
-                person_id=actor or self.person_id, project_id=self.project_id)
-            if lock_keys:
-                db.bind_lock_task(c, lock_keys, task_id,
-                                  project_id=self.project_id)
+        try:
+            with self.conn() as c:
+                if not goal_id:
+                    goal_id = self._maybe_create_task_goal(
+                        c, title=title, intent=intent, track_id=track_id,
+                        sub_track_id=sub_track_id, runner=runner,
+                        branch=branch, namespace=namespace, files=file_list,
+                        created_by=actor or "")
+                task_id = db.create_task(
+                    c, track_id=track_id, sub_track_id=sub_track_id,
+                    title=title, intent=intent, runner=runner,
+                    status="running", person_id=actor or self.person_id,
+                    project_id=self.project_id, branch=branch,
+                    namespace=namespace, mode=mode,
+                    scope_json=json.dumps(file_list), goal_id=goal_id,
+                    segment_index=int(segment_index or 0))
+                if lock_keys:
+                    db.bind_lock_task(c, lock_keys, task_id,
+                                      project_id=self.project_id)
 
-        model = resolve_runner_model(r.spec, model_alias)
-        sink = telemetry.DBSink(
-            self, track_id=track_id or "", sub_track_id=sub_track_id or "",
-            task_id=task_id, task_title=title, runner_id=runner,
-            model=model, intent=intent, person_id=actor,
-            project_id=self.project_id)
-        run_id = sink.on_start(
-            runner_id=runner, model=model, track_id=track_id or "",
-            sub_track_id=sub_track_id or "", task_title=title)
+            model = resolve_runner_model(r.spec, model_alias)
+            sink = telemetry.DBSink(
+                self, track_id=track_id or "", sub_track_id=sub_track_id or "",
+                task_id=task_id, task_title=title, runner_id=runner,
+                model=model, intent=intent, person_id=actor,
+                project_id=self.project_id)
+            run_id = sink.on_start(
+                runner_id=runner, model=model, track_id=track_id or "",
+                sub_track_id=sub_track_id or "", task_title=title)
+            with self.conn() as c:
+                if lock_keys:
+                    db.bind_lock_run(c, task_id=task_id, run_id=run_id,
+                                     project_id=self.project_id)
+        except Exception:
+            try:
+                with self.conn() as c:
+                    db.release_locks_for(c, task_id=locals().get("task_id"),
+                                         project_id="__all__")
+            except Exception:
+                pass
+            raise
 
         th = threading.Thread(
             target=self._run_bg_thread,
@@ -446,7 +936,7 @@ class Harness:
         th.start()
         return {"ok": True, "task_id": task_id, "run_id": run_id,
                 "status": "running", "live": True, "mode": mode,
-                "async_bg": True}
+                "async_bg": True, "goal_id": goal_id}
 
     def _run_bg_thread(self, **kw) -> None:
         try:
@@ -463,11 +953,32 @@ class Harness:
                                    whats_next="Inspect server log and retry.")
             except Exception:
                 pass
+        finally:
+            try:
+                with self.conn() as c:
+                    db.release_locks_for(c, task_id=kw.get("task_id"),
+                                         run_id=kw.get("run_id"),
+                                         project_id="__all__")
+            except Exception:
+                pass
 
-    async def _finish_live_run(self, *, task_id, run_id, sink, r, runner, intent,
-                               track_id, sub_track_id, title, est, branch,
-                               namespace, model_alias, approval_reason,
-                               thread_id, mode, actor=None) -> dict:
+    async def _finish_live_run(self, **kw) -> dict:
+        try:
+            return await self._finish_live_run_core(**kw)
+        finally:
+            try:
+                with self.conn() as c:
+                    db.release_locks_for(c, task_id=kw.get("task_id"),
+                                         run_id=kw.get("run_id"),
+                                         project_id="__all__")
+            except Exception:
+                pass
+
+    async def _finish_live_run_core(self, *, task_id, run_id, sink, r, runner,
+                                    intent, track_id, sub_track_id, title, est,
+                                    branch, namespace, model_alias,
+                                    approval_reason, thread_id, mode,
+                                    actor=None) -> dict:
         run_intent = intent
         if mode == "shadow":
             run_intent = self._shadow_preamble(run_id) + "\n\n" + intent
@@ -512,6 +1023,7 @@ class Harness:
                 pass
 
         summary = self.policy.redact(ho.summary)
+        self._note_runner_quota(runner, summary, ho)
         task_status = ho.status
         stub_diag = ho.verify_not_stub(intent)
         if stub_diag:
@@ -530,6 +1042,16 @@ class Harness:
             db.update_task(c, task_id, status=task_status,
                            whats_done=ho.whats_done, whats_next=ho.whats_next,
                            requires_gate=1 if ho.requires_gate else 0)
+            self._write_task_memory(
+                c, task_id=task_id, run_id=sink.run_id or run_id,
+                track_id=track_id, title=title, summary=summary,
+                whats_done=ho.whats_done, whats_next=ho.whats_next,
+                status=task_status, runner=runner, person_id=actor,
+                project_id=self.project_id)
+            self._record_goal_checkpoint(
+                c, task_id=task_id, run_id=sink.run_id or run_id,
+                status=task_status, summary=summary,
+                whats_done=ho.whats_done, whats_next=ho.whats_next)
             if task_status in ("done", "awaiting_ack", "blocked"):
                 notify.notify_task_completion(c, task_id, thread_id=thread_id,
                                              status=task_status)
@@ -552,7 +1074,9 @@ class Harness:
     async def dispatch_live(self, *, intent, track_id, sub_track_id=None,
                             runner, branch="", thread_id=None, namespace="",
                             model_alias=None, approval_reason="",
-                            mode="live", actor=None, env_roll=False) -> dict:
+                            mode="live", actor=None, env_roll=False, files=None,
+                            worktree="", goal_id=None, segment_index=None,
+                            approved=False) -> dict:
         intent = (intent or "").strip()
         if not intent:
             raise ValueError("intent is required")
@@ -561,11 +1085,21 @@ class Harness:
 
         actor = actor or self.person_id
         est = estimate_tokens(intent)
+        runner, _old = self.monitor.reroute_if_cooldown(runner)
+        if _old is not None:
+            model_alias = self._sanitize_model_alias(runner, model_alias)
+        if runner not in self.registry.ids():
+            raise ValueError(f"unknown runner: {runner}")
         r = self.registry.get(runner)
         cred_ref = r.spec.get("cred_ref")
+        file_list = self._normalize_files(files)
         with self.conn() as c:
             lm = self._lock_manager(c)
-            resources = self._dispatch_resource_keys(branch, namespace, env_roll)
+            wip = self._wip_cap_blocked(c, actor)
+            if wip and not approved:
+                return wip
+            resources = self._dispatch_resource_keys(
+                branch, namespace, env_roll, file_list, worktree)
             vet = self.policy.vet_dispatch(
                 branch=branch, namespace=namespace, est_tokens=est, est_cost=0.0,
                 person_id=self.person_id, project_id=self.project_id,
@@ -573,29 +1107,30 @@ class Harness:
                 lock_resources=resources, lock_project_id=self.project_id)
             if not vet.allowed:
                 return self._blocked_dispatch(vet)
+            gate_blocked = bool(vet.requires_gate and not approved)
             gate_kind = (self._gate_kind(branch, namespace)
-                         if vet.requires_gate else "")
+                         if gate_blocked else "")
             gate_reason = (self._format_gate_reason(gate_kind, vet.reason)
-                           if vet.requires_gate else "")
-            lock_res = self._acquire_dispatch_locks(lm, actor, resources)
-            if not lock_res.get("ok"):
-                return self._blocked_dispatch_lock(lock_res)
-            lock_keys = [lk["resource_key"]
-                         for lk in lock_res.get("locks") or []]
-
+                           if gate_blocked else "")
             title = intent if len(intent) <= 80 else intent[:77] + "..."
-            task_id = db.create_task(
-                c, track_id=track_id, sub_track_id=sub_track_id, title=title,
-                intent=intent, runner=runner,
-                status="blocked" if vet.requires_gate else "running",
-                person_id=actor or self.person_id,
-                project_id=self.project_id,
-                requires_gate=bool(vet.requires_gate))
-            if lock_keys:
-                db.bind_lock_task(c, lock_keys, task_id,
-                                  project_id=self.project_id)
+            task_id = None
+            if gate_blocked:
+                if not goal_id:
+                    goal_id = self._maybe_create_task_goal(
+                        c, title=title, intent=intent, track_id=track_id,
+                        sub_track_id=sub_track_id, runner=runner,
+                        branch=branch, namespace=namespace, files=file_list,
+                        created_by=actor or "")
+                task_id = db.create_task(
+                    c, track_id=track_id, sub_track_id=sub_track_id,
+                    title=title, intent=intent, runner=runner,
+                    status="blocked", person_id=actor or self.person_id,
+                    project_id=self.project_id, requires_gate=True,
+                    branch=branch, namespace=namespace, mode=mode,
+                    scope_json=json.dumps(file_list), goal_id=goal_id,
+                    segment_index=int(segment_index or 0))
 
-        if vet.requires_gate:
+        if gate_blocked:
             ho = Handoff(
                 runner=runner, status="blocked",
                 summary=f"[{r.label}] gate required: {gate_reason}",
@@ -612,101 +1147,162 @@ class Harness:
                                         project_id=self.project_id,
                                         gate_kind=gate_kind)
                 db.update_task(c, task_id, status="blocked",
-                               whats_done=ho.whats_done, whats_next=ho.whats_next)
+                               whats_done=ho.whats_done,
+                               whats_next=ho.whats_next, requires_gate=1)
+                if goal_id:
+                    db.create_escalation(
+                        c, goal_id=goal_id, task_id=task_id, kind="hard_gate",
+                        question=gate_reason or "gate approval required")
             return {"ok": True, "task_id": task_id, "handoff_id": hid,
                     "status": "blocked", "requires_gate": True,
                     "gate_reason": gate_reason, "gate_kind": gate_kind,
                     "summary": summary, "run_id": None, "live": True,
-                    "mode": mode, "async_bg": False}
+                    "mode": mode, "async_bg": False, "goal_id": goal_id}
 
-        policy = self.config.get("policy", {})
-        if (not approval_reason and policy.get("standing_dev_approval")
-                and branch in policy.get("dev_branches", [])
-                and namespace in policy.get("dev_namespaces", [])):
-            approval_reason = (f"standing dev approval: branch={branch} "
-                               f"namespace={namespace}")
-
-        model = resolve_runner_model(r.spec, model_alias)
-        sink = telemetry.DBSink(
-            self, track_id=track_id or "", sub_track_id=sub_track_id or "",
-            task_id=task_id, task_title=title, runner_id=runner,
-            model=model, intent=intent, person_id=actor,
-            project_id=self.project_id)
-        run_intent = intent
-        track_context = self._load_track_context(track_id or "")
-        mandatory_rules = self._load_mandatory_rules()
-        run_intent = self._enrich_llm_intent(
-            run_intent, r.spec, track_context, mandatory_rules)
-        if mode == "shadow":
-            # Pre-register the run so the shadow worker has a run_id to name
-            # its isolated worktree; the runner's on_start reuses it.
-            run_id = sink.on_start(
-                runner_id=runner, model=model,
-                track_id=track_id or "", sub_track_id=sub_track_id or "",
-                task_title=title)
-            run_intent = self._shadow_preamble(run_id) + "\n\n" + run_intent
-        try:
-            ho = await r.run_live(
-                intent=run_intent, track=track_id, sub_track=sub_track_id or "",
-                model_alias=model_alias, sink=sink,
-                approval_reason=approval_reason, branch=branch,
-                namespace=namespace)
-        except asyncio.CancelledError:
-            ho = Handoff(
-                runner=runner, status="blocked",
-                summary=f"[{r.label}] run killed.",
-                whats_done="Run was killed.",
-                whats_next="Reroute or re-dispatch.",
-                model=resolve_runner_model(r.spec, model_alias),
-                category=r.spec.get("cost_category", "compute"))
-        except Exception as e:
-            ho = Handoff(
-                runner=runner, status="blocked",
-                summary=f"[{r.label}] live run error: {e}",
-                whats_done="Live run failed to start.",
-                whats_next="Inspect logs and retry/reroute.",
-                model=resolve_runner_model(r.spec, model_alias),
-                category=r.spec.get("cost_category", "compute"))
-
-        summary = self.policy.redact(ho.summary)
-        task_status = ho.status
-        stub_diag = ho.verify_not_stub(intent)
-        if stub_diag:
-            task_status = "blocked"
-            ho.whats_next = f"⚠ {stub_diag}. Inspect logs & retry/reroute."
+        lock_keys: list[str] = []
         with self.conn() as c:
-            hid = db.record_handoff(c, task_id=task_id, runner=runner,
-                                    summary=summary, status=task_status,
-                                    person_id=actor or self.person_id,
-                                    project_id=self.project_id)
-            db.record_cost(c, task_id=task_id, runner=runner,
-                           category=ho.category, model=ho.model,
-                           tokens_in=est, tokens_out=0, cost_usd=ho.cost_usd,
-                           person_id=actor or self.person_id,
-                           project_id=self.project_id, track_id=track_id)
-            db.update_task(c, task_id, status=task_status,
-                           whats_done=ho.whats_done, whats_next=ho.whats_next,
-                           requires_gate=1 if ho.requires_gate else 0)
-            if task_status in ("done", "awaiting_ack", "blocked"):
-                notify.notify_task_completion(c, task_id, thread_id=thread_id,
-                                             status=task_status)
-            result = {
-                "ok": True, "task_id": task_id, "handoff_id": hid,
-                "status": task_status, "requires_gate": ho.requires_gate,
-                "gate_reason": "", "gate_kind": "",
-                "summary": summary, "run_id": sink.run_id, "live": True,
-                "mode": mode, "async_bg": False,
-            }
-            if thread_id:
-                card = {"kind": "dispatch", "runner": runner,
-                        "track_id": track_id, "status": task_status,
-                        "requires_gate": ho.requires_gate,
-                        "gate_reason": result["gate_reason"],
-                        "task_id": task_id, "handoff_id": hid,
-                        "summary": summary, "run_id": sink.run_id}
-                db.add_message(c, thread_id=thread_id, role="assistant",
-                               content=self._dispatch_blurb(result), card=card)
-        return result
+            lm = self._lock_manager(c)
+            lock_res = self._acquire_dispatch_locks(lm, actor, resources)
+            if not lock_res.get("ok"):
+                return self._blocked_dispatch_lock(lock_res)
+            lock_keys = [lk["resource_key"]
+                         for lk in lock_res.get("locks") or []]
+            if not goal_id:
+                goal_id = self._maybe_create_task_goal(
+                    c, title=title, intent=intent, track_id=track_id,
+                    sub_track_id=sub_track_id, runner=runner, branch=branch,
+                    namespace=namespace, files=file_list, created_by=actor or "")
+            task_id = db.create_task(
+                c, track_id=track_id, sub_track_id=sub_track_id, title=title,
+                intent=intent, runner=runner, status="running",
+                person_id=actor or self.person_id, project_id=self.project_id,
+                requires_gate=False, branch=branch, namespace=namespace,
+                mode=mode, scope_json=json.dumps(file_list), goal_id=goal_id,
+                segment_index=int(segment_index or 0))
+            if lock_keys:
+                db.bind_lock_task(c, lock_keys, task_id,
+                                  project_id=self.project_id)
+
+        run_id_ref = None
+        try:
+            policy = self.config.get("policy", {})
+            if (not approval_reason and policy.get("standing_dev_approval")
+                    and branch in policy.get("dev_branches", [])
+                    and namespace in policy.get("dev_namespaces", [])):
+                approval_reason = (f"standing dev approval: branch={branch} "
+                                   f"namespace={namespace}")
+
+            model = resolve_runner_model(r.spec, model_alias)
+            sink = telemetry.DBSink(
+                self, track_id=track_id or "", sub_track_id=sub_track_id or "",
+                task_id=task_id, task_title=title, runner_id=runner,
+                model=model, intent=intent, person_id=actor,
+                project_id=self.project_id)
+            run_intent = intent
+            track_context = self._load_track_context(track_id or "")
+            mandatory_rules = self._load_mandatory_rules()
+            run_intent = self._enrich_llm_intent(
+                run_intent, r.spec, track_context, mandatory_rules)
+            if mode == "shadow":
+                # Pre-register the run so the shadow worker has a run_id to name
+                # its isolated worktree; the runner's on_start reuses it.
+                run_id = sink.on_start(
+                    runner_id=runner, model=model,
+                    track_id=track_id or "", sub_track_id=sub_track_id or "",
+                    task_title=title)
+                run_id_ref = run_id
+                with self.conn() as c:
+                    if lock_keys:
+                        db.bind_lock_run(c, task_id=task_id, run_id=run_id,
+                                         project_id=self.project_id)
+                run_intent = self._shadow_preamble(run_id) + "\n\n" + run_intent
+            try:
+                ho = await r.run_live(
+                    intent=run_intent, track=track_id,
+                    sub_track=sub_track_id or "",
+                    model_alias=model_alias, sink=sink,
+                    approval_reason=approval_reason, branch=branch,
+                    namespace=namespace)
+            except asyncio.CancelledError:
+                ho = Handoff(
+                    runner=runner, status="blocked",
+                    summary=f"[{r.label}] run killed.",
+                    whats_done="Run was killed.",
+                    whats_next="Reroute or re-dispatch.",
+                    model=resolve_runner_model(r.spec, model_alias),
+                    category=r.spec.get("cost_category", "compute"))
+            except Exception as e:
+                ho = Handoff(
+                    runner=runner, status="blocked",
+                    summary=f"[{r.label}] live run error: {e}",
+                    whats_done="Live run failed to start.",
+                    whats_next="Inspect logs and retry/reroute.",
+                    model=resolve_runner_model(r.spec, model_alias),
+                    category=r.spec.get("cost_category", "compute"))
+            run_id_ref = sink.run_id or run_id_ref
+
+            summary = self.policy.redact(ho.summary)
+            self._note_runner_quota(runner, summary, ho)
+            task_status = ho.status
+            stub_diag = ho.verify_not_stub(intent)
+            if stub_diag:
+                task_status = "blocked"
+                ho.whats_next = f"⚠ {stub_diag}. Inspect logs & retry/reroute."
+            with self.conn() as c:
+                if lock_keys and run_id_ref:
+                    db.bind_lock_run(c, task_id=task_id, run_id=run_id_ref,
+                                     project_id=self.project_id)
+                hid = db.record_handoff(c, task_id=task_id, runner=runner,
+                                        summary=summary, status=task_status,
+                                        person_id=actor or self.person_id,
+                                        project_id=self.project_id)
+                db.record_cost(c, task_id=task_id, runner=runner,
+                               category=ho.category, model=ho.model,
+                               tokens_in=est, tokens_out=0,
+                               cost_usd=ho.cost_usd,
+                               person_id=actor or self.person_id,
+                               project_id=self.project_id, track_id=track_id)
+                db.update_task(c, task_id, status=task_status,
+                               whats_done=ho.whats_done,
+                               whats_next=ho.whats_next,
+                               requires_gate=1 if ho.requires_gate else 0)
+                self._write_task_memory(
+                    c, task_id=task_id, run_id=run_id_ref, track_id=track_id,
+                    title=title, summary=summary, whats_done=ho.whats_done,
+                    whats_next=ho.whats_next, status=task_status,
+                    runner=runner, person_id=actor, project_id=self.project_id)
+                self._record_goal_checkpoint(
+                    c, task_id=task_id, run_id=run_id_ref,
+                    status=task_status, summary=summary,
+                    whats_done=ho.whats_done, whats_next=ho.whats_next)
+                if task_status in ("done", "awaiting_ack", "blocked"):
+                    notify.notify_task_completion(
+                        c, task_id, thread_id=thread_id, status=task_status)
+                result = {
+                    "ok": True, "task_id": task_id, "handoff_id": hid,
+                    "status": task_status, "requires_gate": ho.requires_gate,
+                    "gate_reason": "", "gate_kind": "",
+                    "summary": summary, "run_id": sink.run_id, "live": True,
+                    "mode": mode, "async_bg": False, "goal_id": goal_id,
+                }
+                if thread_id:
+                    card = {"kind": "dispatch", "runner": runner,
+                            "track_id": track_id, "status": task_status,
+                            "requires_gate": ho.requires_gate,
+                            "gate_reason": result["gate_reason"],
+                            "task_id": task_id, "handoff_id": hid,
+                            "summary": summary, "run_id": sink.run_id}
+                    db.add_message(c, thread_id=thread_id, role="assistant",
+                                   content=self._dispatch_blurb(result),
+                                   card=card)
+            return result
+        finally:
+            try:
+                with self.conn() as c:
+                    db.release_locks_for(c, task_id=task_id, run_id=run_id_ref,
+                                         project_id="__all__")
+            except Exception:
+                pass
 
     def _kill_run(self, run_id: str, outcome: str = "killed") -> dict | None:
         handle = self.live_runs.pop(run_id, None)
@@ -971,6 +1567,28 @@ class Harness:
             return True
         return False
 
+    # ---- identity + actor helpers --------------------------------------
+    def _me_person_id(self, headers: dict | None = None) -> str:
+        """Authenticated identity, matching the /api/me person_id exactly."""
+        cf_email = ""
+        if headers:
+            h = {k.lower(): v for k, v in headers.items()}
+            cf_email = h.get("cf-access-authenticated-user-email", "").strip()
+        return (cf_email or self.person_id
+                or os.environ.get("DIRECTOR_DEFAULT_USER", "local")
+                or "local")
+
+    def _chat_actor(self, body: dict, headers: dict | None = None) -> str:
+        """Actor for chat/thread creation; defaults to the /api/me identity."""
+        return (body.get("actor") or body.get("person_id")
+                or body.get("member") or self._me_person_id(headers))
+
+    def _project_for(self, body: dict | None = None) -> str | None:
+        """Effective project for single-project chat/thread scoping."""
+        if self.project_id:
+            return self.project_id
+        return ((body or {}).get("project_id") or "").strip() or None
+
     # ---- request router (shared by HTTP server + tests) ---------------
     def route(self, method: str, path: str, body: dict | None,
               headers: dict | None = None) -> tuple[int, dict]:
@@ -1021,7 +1639,7 @@ class Harness:
                 if headers:
                     h = {k.lower(): v for k, v in headers.items()}
                     cf_email = h.get("cf-access-authenticated-user-email", "").strip()
-                person_id = (cf_email
+                person_id = (cf_email or self.person_id
                              or os.environ.get("DIRECTOR_DEFAULT_USER", "local")
                              or "local")
                 return 200, {"ok": True, "person_id": person_id,
@@ -1033,10 +1651,83 @@ class Harness:
                 return 200, self.config_view()
             if path == "/api/monitor/status":
                 return 200, self.monitor.status()
+            if path == "/api/train/status":
+                qp_project = (query_params.get("project_id") or "").strip() or (
+                    self.project_id or "")
+                return 200, train.status(c, self.config, project_id=qp_project)
+            if path == "/api/train/slots":
+                qp_project = (query_params.get("project_id") or "").strip() or (
+                    self.project_id or "")
+                return 200, {"ok": True, "slots": train.list_slots(
+                    c, self.config, project_id=qp_project),
+                    "config": train.cfg_of(self.config)}
+            if path == "/api/goals":
+                qp_project = (query_params.get("project_id") or "").strip() or None
+                return 200, {"ok": True, "goals": db.list_goals(
+                    c, status=query_params.get("status") or None,
+                    project_id=qp_project,
+                    track_id=query_params.get("track_id") or None)}
+            if path.startswith("/api/goals/"):
+                gid = path.split("/")[3] if len(path.split("/")) >= 4 else ""
+                goal = db.get_goal(c, gid)
+                if not goal:
+                    return 404, {"ok": False, "error": "unknown goal"}
+                return 200, {
+                    "ok": True, "goal": goal,
+                    "tasks": db.list_goal_tasks(c, gid),
+                    "checkpoints": db.list_checkpoints(c, gid),
+                    "escalations": db.list_escalations(c, goal_id=gid),
+                    "continuations": db.count_goal_continuations(c, gid),
+                }
+            if path == "/api/memory":
+                q = (query_params.get("q") or "").strip()
+                with_kind = query_params.get("kind") or None
+                if q:
+                    res = context_rag.retrieve(
+                        c, q, kind=with_kind,
+                        top_k=int(query_params.get("top_k") or 8),
+                        token_budget=(int(query_params["token_budget"])
+                                      if query_params.get("token_budget") else None))
+                    chunks = [ch for ch in res.get("chunks") or []
+                              if str(ch.get("path") or "").startswith(
+                                  context_rag.MEMORY_PATH_PREFIX)]
+                    return 200, {"ok": True, "chunks": chunks,
+                                 "tokens": sum(ch.get("tokens", 0) for ch in chunks)}
+                rows = [dict(r) for r in c.execute(
+                    "SELECT chunk_id, path, kind, track_id, scope, title, body, "
+                    "updated_at FROM context_chunks WHERE path LIKE 'memory/%' "
+                    "ORDER BY updated_at DESC LIMIT 200").fetchall()]
+                return 200, {"ok": True, "chunks": rows}
             if path == "/api/tracks":
-                return 200, {"tracks": db.board(c, scope=self._get_scope(query_params))}
+                scope = self._get_scope(query_params)
+                rows = db.board(c, scope=scope)
+                # Unscoped harness: lazily seed configured project-specific
+                # tracks so per-project switching has its own board.
+                if not rows and scope and scope[0] is None and scope[1]:
+                    qp = scope[1]
+                    project_ids = {p.get("id") for p in
+                                   (self.config.get("projects") or [])}
+                    if qp in project_ids:
+                        try:
+                            scoped = load_scoped_config(
+                                self.person_id or "local", qp)
+                            db.seed_tracks(c, scoped.get("tracks") or [],
+                                           person_id=None, project_id=qp)
+                            rows = db.board(c, scope=scope)
+                        except Exception:
+                            rows = []
+                return 200, {"tracks": rows}
             if path == "/api/tasks":
                 return 200, {"tasks": db.list_tasks(c, scope=self._get_scope(query_params))}
+            if path.startswith("/api/tasks/") and path.endswith("/logs"):
+                parts = path.split("/")
+                if len(parts) == 5 and parts[3]:
+                    try:
+                        limit = int(query_params.get("limit") or 200)
+                    except (TypeError, ValueError):
+                        limit = 200
+                    return self.task_logs(c, parts[3],
+                                          limit=max(1, min(limit, 1000)))
             if path == "/api/handoffs":
                 return 200, {"handoffs": db.handoff_feed(c, scope=self._get_scope(query_params))}
             if path == "/api/acks":
@@ -1120,6 +1811,33 @@ class Harness:
                     "kpis": kpis,
                     "bottleneck_metrics": bottlenecks,
                 }
+            if path == "/api/voyage/overview":
+                qp_project = (query_params.get("project_id") or "").strip() or None
+                scope = (None, qp_project) if qp_project else self.scope
+                active = db.active_runs(c)
+                policy = self.config.get("policy") or {}
+                silent_s = policy.get("silent_hang_s", telemetry.DEFAULT_SILENT_HANG_S)
+                agents = telemetry.watchdog_view(active, silent_hang_s=silent_s)
+                lanes = [a for a in agents if not a.get("finished_at")]
+                stalls = [a for a in agents if a.get("stuck")]
+                locks = db.active_locks(c)
+                kpis = db.agent_kpis(c, silent_hang_s=silent_s)
+                bm = [dict(r) for r in c.execute(
+                    "SELECT * FROM bottleneck_metrics ORDER BY id DESC LIMIT 20"
+                ).fetchall()]
+                mon = self.monitor.status()
+                return 200, {
+                    "ok": True,
+                    "project_id": qp_project,
+                    "lanes": lanes,
+                    "stalls": stalls,
+                    "bottlenecks": bm,
+                    "locks": locks,
+                    "telemetry": {"runner_cooldowns": mon.get("runner_cooldowns", {}),
+                                  "phase_time_pct": kpis.get("phase_time_pct", {}),
+                                  "top_stuck_causes": kpis.get("top_stuck_causes", [])},
+                    "stages": kpis.get("phase_time_pct", {}),
+                }
             if path == "/api/mcp":
                 if not self._is_admin_request(headers):
                     return 403, {"ok": False, "error": "forbidden: admin credentials required"}
@@ -1132,6 +1850,81 @@ class Harness:
                     },
                 }
         return 404, {"error": "not found"}
+
+    def task_logs(self, c, task_id: str, limit: int = 200):
+        """Latest human-readable log lines for a task (agent_runs + agent_events)."""
+        task = db.get_task(c, task_id)
+        runs = [dict(r) for r in c.execute(
+            "SELECT * FROM agent_runs WHERE task_id=? "
+            "ORDER BY COALESCE(started_at,'') DESC, run_id DESC",
+            (task_id,)).fetchall()]
+        if not task and not runs:
+            return 404, {"error": "unknown task"}
+        run = runs[0] if runs else None
+        lines: list[dict] = []
+        if run:
+            ev_rows = [dict(r) for r in c.execute(
+                "SELECT * FROM agent_events WHERE run_id=? ORDER BY id ASC",
+                (run["run_id"],)).fetchall()][-limit:]
+            last_text = ""
+            for ev in ev_rows:
+                kind = ev.get("kind") or "line"
+                phase = ev.get("phase") or ""
+                raw = ev.get("line") or ""
+                if kind == "line":
+                    texts = format_log_line(raw)
+                elif kind == "phase":
+                    texts = [raw or (f"phase -> {phase}" if phase else "")]
+                elif kind == "start":
+                    texts = [raw or "run started"]
+                elif kind == "finish":
+                    texts = [f"finish: {raw}" if raw else "finish"]
+                elif kind in ("kill", "reroute", "monitor_kick"):
+                    texts = [raw or kind.replace("_", " ")]
+                else:
+                    texts = format_log_line(raw)
+                for text in texts:
+                    text = (text or "").strip()
+                    if not text or text == last_text:
+                        continue
+                    last_text = text
+                    lines.append({
+                        "ts": ev.get("ts") or "",
+                        "kind": kind,
+                        "phase": phase,
+                        "stream": ev.get("stream") or "",
+                        "text": text,
+                    })
+        status = str((task or {}).get("status") or "")
+        if not status and run:
+            status = str(run.get("outcome") or (
+                "running" if not run.get("finished_at") else "done"))
+        last_line = ""
+        if run:
+            raw_last = str(run.get("last_line") or "").strip()
+            if raw_last:
+                if raw_last[0] in "{[":
+                    fmtd = format_log_line(raw_last)
+                    last_line = fmtd[0] if fmtd else ""
+                else:
+                    last_line = _clip_log(raw_last, 240)
+                if last_line.lower() in ("step_start", "step_finish"):
+                    last_line = last_line.replace("_", " ")
+        running = status in ("running", "pending", "queued")
+        return 200, {
+            "ok": True,
+            "task_id": task_id,
+            "status": status,
+            "running": running,
+            "terminal": not running,
+            "run_id": (run or {}).get("run_id"),
+            "runner": ((run or {}).get("runner_id")
+                       or (task or {}).get("runner") or ""),
+            "model": (run or {}).get("model") or "",
+            "duration_s": round(float((run or {}).get("duration_s") or 0.0), 3),
+            "last_line": last_line,
+            "lines": lines,
+        }
 
     def _post(self, path, body, *, headers: dict | None = None):
         if path == "/api/monitor/tick":
@@ -1162,6 +1955,9 @@ class Harness:
                 return 200, {"ok": True, "run_id": rid,
                              "outcome": row.get("outcome") or "killed"}
             next_runner = self._next_tier_runner(row.get("runner_id"))
+            runner_override = (body.get("runner") or "").strip()
+            if runner_override and runner_override in self.registry.ids():
+                next_runner = runner_override
             intent = body.get("intent")
             track_id = body.get("track_id") or row.get("track_id")
             sub_track_id = body.get("sub_track_id", row.get("sub_track_id"))
@@ -1170,6 +1966,9 @@ class Harness:
                     t = db.get_task(c, row.get("task_id")) if row.get("task_id") else None
                 intent = ((t or {}).get("intent") or (t or {}).get("title")
                           or f"Continue run {rid}")
+            course_correction = (body.get("course_correction") or "").strip()
+            if course_correction:
+                intent = f"[COURSE-CORRECTION] {course_correction}\n\nOriginal: {intent}"
             try:
                 result = self.dispatch(
                     intent=intent, track_id=track_id, sub_track_id=sub_track_id,
@@ -1222,7 +2021,13 @@ class Harness:
                 async_bg=async_bg, mode=req_mode,
                 actor=(body.get("actor") or body.get("person_id")
                        or body.get("member") or None),
-                env_roll=bool(body.get("env_roll", False)))
+                env_roll=bool(body.get("env_roll", False)),
+                files=(body.get("files") if body.get("files") is not None
+                       else body.get("scope")),
+                worktree=body.get("worktree", ""),
+                goal_id=body.get("goal_id"),
+                segment_index=body.get("segment_index"),
+                approved=bool(body.get("approved", False)))
         if path == "/api/chat/stream":
             # SSE streaming chat — returns a generator-compatible payload.
             # In the HTTP layer the server sends text/event-stream; here we
@@ -1237,20 +2042,20 @@ class Harness:
             chat_mode = body.get("mode") or default_mode
             if chat_mode not in VALID_MODES:
                 chat_mode = default_mode
-            chat_actor = (body.get("actor") or body.get("person_id")
-                          or body.get("member") or self.person_id)
+            chat_actor = self._chat_actor(body, headers)
+            chat_project = self._project_for(body)
             with self.conn() as c:
                 tid = body.get("thread_id")
                 if not tid:
-                    tid = db.create_thread(c, title=content[:48],
-                                           person_id=self.person_id,
-                                           project_id=self.project_id)
+                    tid = db.get_or_create_project_thread(
+                        c, chat_actor, chat_project, title=content[:48])
                 prior = db.get_messages(c, tid)
                 db.add_message(c, thread_id=tid, role="user", content=content)
                 board = db.board(c, scope=self.scope)
                 recent = [{"role": m["role"], "content": m["content"]}
                           for m in prior if m.get("content")][-5:]
-                reply, inferred, action = chat.reply(self, board, content, recent)
+                reply, inferred, action = chat.reply(self, board, content, recent,
+                                                     actor=chat_actor)
                 card = ({"kind": "track_infer", **inferred}
                         if inferred and not action else None)
                 asst = db.add_message(c, thread_id=tid, role="assistant",
@@ -1294,12 +2099,12 @@ class Harness:
                     if not content:
                         return 400, {"ok": False, "error": "content is required for voyage_chat"}
                     from . import chat
-                    actor = (body.get("actor") or self.person_id)
+                    actor = self._chat_actor(body, headers)
+                    chat_project = self._project_for(body)
                     tid = body.get("thread_id")
                     if not tid:
-                        tid = db.create_thread(c, title=content[:48],
-                                               person_id=self.person_id,
-                                               project_id=self.project_id)
+                        tid = db.get_or_create_project_thread(
+                            c, actor, chat_project, title=content[:48])
                     board_data = db.board(c, scope=self.scope)
                     prior = db.get_messages(c, tid)
                     user = db.add_message(c, thread_id=tid, role="user", content=content)
@@ -1334,14 +2139,13 @@ class Harness:
             chat_mode = body.get("mode") or default_mode
             if chat_mode not in VALID_MODES:
                 chat_mode = default_mode
-            chat_actor = (body.get("actor") or body.get("person_id")
-                          or body.get("member") or self.person_id)
+            chat_actor = self._chat_actor(body, headers)
+            chat_project = self._project_for(body)
             with self.conn() as c:
                 tid = body.get("thread_id")
                 if not tid:
-                    tid = db.create_thread(c, title=content[:48],
-                                           person_id=self.person_id,
-                                           project_id=self.project_id)
+                    tid = db.get_or_create_project_thread(
+                        c, chat_actor, chat_project, title=content[:48])
                 prior = db.get_messages(c, tid)
                 user = db.add_message(c, thread_id=tid, role="user", content=content)
                 board = db.board(c, scope=self.scope)
@@ -1379,6 +2183,114 @@ class Harness:
                          "assistant": asst, "inferred": inferred,
                          "dispatched": dispatched, "mode": chat_mode}
         with self.conn() as c:
+            if path == "/api/train/enqueue":
+                namespace = (body.get("namespace") or "").strip()
+                if not namespace:
+                    return 400, {"ok": False, "error": "namespace is required"}
+                try:
+                    res = train.enqueue(
+                        c, self.config, namespace=namespace,
+                        pr_ref=body.get("pr_ref") or body.get("ref") or "",
+                        task_id=body.get("task_id"),
+                        track_id=body.get("track_id"),
+                        requested_by=(body.get("requested_by")
+                                      or body.get("actor")
+                                      or body.get("person_id") or ""),
+                        files=body.get("files") if body.get("files") is not None
+                        else body.get("scope"),
+                        scope_json=body.get("scope_json"),
+                        units=int(body.get("units") or 1),
+                        project_id=(body.get("project_id") or self.project_id
+                                    or ""))
+                except ValueError as e:
+                    return 400, {"ok": False, "error": str(e)}
+                return 200, res
+            if path == "/api/train/advance":
+                project_id = (body.get("project_id") or self.project_id or "")
+                res = train.advance(
+                    c, self.config,
+                    namespace=(body.get("namespace") or "").strip() or None,
+                    train_id=body.get("train_id"),
+                    project_id=project_id,
+                    actor=(body.get("actor") or body.get("person_id")
+                           or "release-train"),
+                    now_ts=body.get("now_ts"))
+                return 200, res
+            if path == "/api/train/tick":
+                project_id = (body.get("project_id") or self.project_id or "")
+                return 200, train.tick(c, self.config,
+                                       now_ts=body.get("now_ts"),
+                                       project_id=project_id)
+            if path == "/api/train/cancel":
+                tid = body.get("train_id")
+                tr = db.get_release_train(c, tid) if tid else None
+                if not tr:
+                    return 404, {"ok": False, "error": "unknown train"}
+                db.update_release_train(c, tid, status="cancelled",
+                                        reason=body.get("reason") or "cancelled",
+                                        finished_at=db.now())
+                for it in db.list_train_items(c, train_id=tid, status="queued"):
+                    db.update_train_item(c, it["id"], status="cancelled")
+                return 200, {"ok": True, "train_id": tid, "status": "cancelled"}
+            if path == "/api/goals":
+                direction = (body.get("direction") or body.get("intent")
+                             or body.get("title") or "").strip()
+                title = (body.get("title") or direction[:120]).strip()
+                if not (title or direction):
+                    return 400, {"ok": False, "error": "title/direction is required"}
+                mon = self.config.get("monitor") or {}
+                max_cont = int(body.get("max_continuations")
+                               or mon.get("max_continuations") or 3)
+                gid = db.create_goal(
+                    c, title=title, direction=direction, track_id=body.get("track_id"),
+                    sub_track_id=body.get("sub_track_id"),
+                    project_id=(body.get("project_id") or self.project_id or ""),
+                    created_by=(body.get("created_by") or body.get("actor")
+                                or self.person_id or ""),
+                    acceptance_criteria=body.get("acceptance_criteria"),
+                    max_waves=int(body.get("max_waves") or (max_cont + 1)),
+                    max_continuations=max_cont,
+                    runner=body.get("runner") or "",
+                    branch=body.get("branch") or "",
+                    namespace=body.get("namespace") or "",
+                    files=self._normalize_files(body.get("files")))
+                result = {"ok": True, "goal_id": gid, "goal": db.get_goal(c, gid)}
+                if body.get("auto_dispatch") or body.get("dispatch"):
+                    goal = db.get_goal(c, gid)
+                    try:
+                        disp = self.dispatch(
+                            intent=direction or title,
+                            track_id=body.get("track_id"),
+                            sub_track_id=body.get("sub_track_id"),
+                            runner=(body.get("runner")
+                                    or self._default_worker_runner()),
+                            branch=body.get("branch") or "",
+                            namespace=body.get("namespace") or "",
+                            files=body.get("files"),
+                            dry_run=bool(body.get("dry_run", True)),
+                            mode=body.get("mode") or "",
+                            goal_id=gid, actor=body.get("actor") or self.person_id)
+                        result["dispatch"] = disp
+                        result["task_id"] = disp.get("task_id")
+                    except Exception as exc:
+                        result["dispatch_error"] = str(exc)
+                return 200, result
+            m_goal = re.match(r"^/api/goals/([^/]+)/(pause|resume|cancel)$",
+                              path)
+            if m_goal:
+                gid, action = m_goal.group(1), m_goal.group(2)
+                goal = db.get_goal(c, gid)
+                if not goal:
+                    return 404, {"ok": False, "error": "unknown goal"}
+                new_status = {"pause": "paused_by_human", "resume": "active",
+                              "cancel": "cancelled"}[action]
+                fields = {"status": new_status}
+                if action == "cancel":
+                    fields["closed_at"] = db.now()
+                db.update_goal(c, gid, **fields)
+                return 200, {"ok": True, "goal_id": gid,
+                             "status": new_status,
+                             "goal": db.get_goal(c, gid)}
             if path == "/api/decisions":
                 actor = (body.get("actor") or body.get("person_id")
                          or self.person_id or "")
@@ -1400,9 +2312,10 @@ class Harness:
                                     status=body.get("status", "resolved"))
                 return 200, {"ok": True, "id": did}
             if path == "/api/threads":
-                tid = db.create_thread(c, title=body.get("title") or "New thread",
-                                       person_id=self.person_id,
-                                       project_id=self.project_id)
+                tid = db.get_or_create_project_thread(
+                    c, self._chat_actor(body, headers),
+                    self._project_for(body),
+                    title=body.get("title") or "New thread")
                 return 200, {"ok": True, "thread_id": tid}
             if path == "/api/tracks":
                 name = (body.get("name") or "").strip()
@@ -1413,7 +2326,8 @@ class Harness:
                     subs = [s for s in re.split(r"[,\n]", subs)]
                 tid = db.create_track(
                     c, name=name, description=(body.get("description") or "").strip(),
-                    sub_tracks=subs, person_id=self.person_id, project_id=self.project_id)
+                    sub_tracks=subs, person_id=self.person_id,
+                    project_id=self._project_for(body))
                 return 200, {"ok": True, "track_id": tid}
             if path == "/api/tracks/edit":
                 if not body.get("track_id"):
@@ -1576,8 +2490,11 @@ class Harness:
                 prefix = assignee_m.get("branch_prefix") or ""
                 resource_key = (body.get("resource_key")
                                 or f"branch:{prefix}{track_id}")
-                lock_res = lm.acquire(assignee, resource_key, kind="branch",
-                                      project_id=self.project_id)
+                claim_files = self._normalize_files(
+                    body.get("files") or body.get("scope"))
+                claim_resources = [resource_key] + [f"file:{f}" for f in claim_files]
+                lock_res = lm.acquire_many(assignee, claim_resources,
+                                           project_id=self.project_id)
                 if not lock_res.get("ok"):
                     return 409, {
                         "ok": False, "code": "lock_held",
@@ -1585,6 +2502,7 @@ class Harness:
                         "held_by": lock_res.get("held_by"),
                         "lock": lock_res.get("lock"),
                     }
+                first_lock = (lock_res.get("locks") or [{}])[0]
                 already_same = (row.get("status") == "claimed"
                                 and row.get("claimed_by") == assignee)
                 db.update_assignment(c, aid, claimed_by=assignee,
@@ -1598,16 +2516,18 @@ class Harness:
                         c, track_id=track_id,
                         sub_track_id=row.get("sub_track_id"), title=title,
                         intent=title, runner=runner, status="pending",
-                        person_id=assignee, project_id=self.project_id)
+                        person_id=assignee, project_id=self.project_id,
+                        scope_json=json.dumps(claim_files))
                     db.bind_lock_task(
-                        c, [lock_res["lock"]["resource_key"]], tid,
+                        c, [lk["resource_key"]
+                            for lk in lock_res.get("locks") or []], tid,
                         project_id=self.project_id)
                 return 200, {
                     "ok": True, "assignment": db.get_assignment(c, aid),
                     "task_id": tid, "claimed_by": assignee,
                     "lock": db.get_active_lock(
-                        c, lock_res["lock"]["resource_key"],
-                        self.project_id) or lock_res.get("lock"),
+                        c, first_lock.get("resource_key", resource_key),
+                        self.project_id) or first_lock,
                 }
             if path == "/api/team/pool/contribute":
                 pid = (body.get("person_id") or body.get("actor")
@@ -1632,10 +2552,13 @@ class Harness:
                              **db.pool_summary(c)}
             if path == "/api/gate/approve":
                 task_id = body["task_id"]
-                row = c.execute("SELECT handoff_id FROM tasks WHERE id=?",
+                row = c.execute("SELECT * FROM tasks WHERE id=?",
                                 (task_id,)).fetchone()
+                if not row:
+                    return 404, {"ok": False, "error": "unknown task",
+                                 "task_id": task_id}
                 h = None
-                if row and row["handoff_id"]:
+                if row["handoff_id"]:
                     h = c.execute("SELECT * FROM handoffs WHERE id=?",
                                   (row["handoff_id"],)).fetchone()
                 gate_kind = (h["gate_kind"] if h and h["gate_kind"] else "")
@@ -1655,11 +2578,105 @@ class Harness:
                             "gate_kind": gate_kind or "main_gate",
                         }
                 db.update_task(c, task_id, status="running")
-                if row and row["handoff_id"]:
+                if row["handoff_id"]:
                     c.execute("UPDATE handoffs SET status='approved' WHERE id=?",
                               (row["handoff_id"],))
                     c.commit()
-                return 200, {"ok": True, "task_id": task_id,
-                             "status": "running", "approved_by": actor,
-                             "gate_kind": gate_kind}
+                # Resolve any open escalation for this gated task.
+                for esc in db.list_escalations(c, status="open"):
+                    if esc.get("task_id") == task_id:
+                        db.answer_escalation(
+                            c, esc["id"],
+                            answer=(body.get("answer")
+                                    or body.get("approval_note")
+                                    or "approved"),
+                            answered_by=actor or "")
+                task = db.get_task(c, task_id) or dict(row)
+                orig_intent = (task.get("intent") or task.get("title") or "").strip()
+                approval_note = (body.get("approval_note")
+                                 or body.get("answer") or "").strip()
+                resume_intent = (
+                    f"[GATE-APPROVED] approved by {actor or 'system'}"
+                    + (f": {approval_note}" if approval_note else "")
+                    + f"\n\n{orig_intent}")
+                orig_mode = (task.get("mode") or "").strip()
+                if orig_mode not in VALID_MODES:
+                    orig_mode = ("dry_run" if os.environ.get("CAPTAIN_DISABLE_LIVE")
+                                 else "live")
+                req_mode = (body.get("mode") or "").strip()
+                if req_mode in VALID_MODES:
+                    orig_mode = req_mode
+                resume_files = self._normalize_files(
+                    body.get("files"), task.get("scope_json"))
+                resumed = None
+                resume_error = None
+                try:
+                    resumed = self.dispatch(
+                        intent=resume_intent,
+                        track_id=task.get("track_id"),
+                        sub_track_id=task.get("sub_track_id"),
+                        runner=(body.get("runner") or task.get("runner")
+                                or self._default_worker_runner()),
+                        branch=(body.get("branch") or task.get("branch") or ""),
+                        namespace=(body.get("namespace")
+                                   or task.get("namespace") or ""),
+                        files=resume_files if resume_files else None,
+                        dry_run=(orig_mode == "dry_run"),
+                        mode=orig_mode,
+                        thread_id=body.get("thread_id"),
+                        actor=actor, approved=True,
+                        goal_id=task.get("goal_id"),
+                        segment_index=int(task.get("segment_index") or 0),
+                        async_bg=False)
+                except Exception as exc:
+                    resume_error = str(exc)
+                out = {"ok": True, "task_id": task_id, "status": "running",
+                       "approved_by": actor, "gate_kind": gate_kind,
+                       "resumed": resumed,
+                       "resumed_task_id": (resumed or {}).get("task_id"),
+                       "run_id": (resumed or {}).get("run_id")}
+                if resume_error:
+                    out["resume_error"] = resume_error
+                return 200, out
+        m = re.match(r"^/api/agents/([^/]+)/steer$", path)
+        if m:
+            rid = m.group(1)
+            message = (body.get("message") or body.get("content") or "").strip()
+            if not message:
+                return 400, {"error": "message is required"}
+            with self.conn() as c:
+                row = db.get_run(c, rid)
+                if row is None:
+                    return 404, {"error": "unknown agent run"}
+                db.add_event(c, run_id=rid, kind="steer",
+                             line=f"[steer] {message[:400]}", stream="director")
+                thread_id = body.get("thread_id")
+                actor = (body.get("actor") or self.person_id or "")
+                if thread_id:
+                    db.add_message(c, thread_id=thread_id, role="user",
+                                   content=f"[Steer] {message}")
+            return 200, {"ok": True, "run_id": rid, "message": message}
+        m = re.match(r"^/api/tasks/([^/]+)/wave$", path)
+        if m:
+            task_id = m.group(1)
+            intent = (body.get("intent") or "").strip()
+            if not intent:
+                return 400, {"error": "intent is required"}
+            with self.conn() as c:
+                task = db.get_task(c, task_id)
+            if not task:
+                return 404, {"error": "unknown task"}
+            runner = (body.get("runner") or task.get("runner")
+                      or self._default_worker_runner())
+            track_id = body.get("track_id") or task.get("track_id")
+            sub_track_id = body.get("sub_track_id") or task.get("sub_track_id")
+            actor = (body.get("actor") or task.get("person_id") or self.person_id)
+            dry_run = bool(body.get("dry_run", os.environ.get("CAPTAIN_DISABLE_LIVE")))
+            mode = body.get("mode") or ("dry_run" if dry_run else "live")
+            result = self.dispatch(
+                intent=intent, track_id=track_id, sub_track_id=sub_track_id,
+                runner=runner, branch=body.get("branch", ""),
+                dry_run=dry_run, thread_id=body.get("thread_id"),
+                mode=mode, actor=actor, async_bg=(mode in ("live","shadow")))
+            return 200, {"ok": True, "parent_task_id": task_id, **result}
         return 404, {"error": "not found"}

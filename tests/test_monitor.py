@@ -174,7 +174,7 @@ def test_monitor_never_kicks_kick_tasks(harness):
                        "Original task (task-orig): do work")
     with harness.conn() as c:
         db.record_handoff(c, task_id=tid, runner="opencode",
-                          summary="[OpenCode CLI] exit=1 model=vendor/coder",
+                          summary="[AIHub OpenCode CLI] exit=1 model=opencode/coder",
                           status="blocked")
     _run(harness, tid, started=_iso(now - 600), heartbeat=_iso(now - 400))
     res = harness.monitor.tick(now_ts=now)
@@ -184,23 +184,27 @@ def test_monitor_never_kicks_kick_tasks(harness):
 
 
 def test_kicked_task_reroutes_failed_runner(harness):
-    """When a runner failed (exit!=0), kicks reroute to the default worker runner."""
+    """When a runner failed (exit!=0), kicks reroute to plan_runner / alternative runner."""
     tid = _task(harness, status="blocked", title="broken runner work")
     with harness.conn() as c:
         c.execute("UPDATE tasks SET runner='opencode' WHERE id=?", (tid,))
         c.commit()
         db.record_handoff(
             c, task_id=tid, runner="opencode",
-            summary="[OpenCode CLI] exit=1 model=vendor/vendor/coder\n"
+            summary="[AIHub OpenCode CLI] exit=1 model=opencode/coder\n"
                     "Access token is missing",
             status="blocked")
     res = harness.monitor.tick()
     assert res["kicks"] == 1
     act = res["actions"][0]
-    assert act["runner"] == "claude_cli"
+    expected_runner = (
+        (harness.config.get("program") or {}).get("tiering") or {}
+    ).get("plan_runner") or "claude_cli"
+    assert act["runner"] == expected_runner
+    assert act["runner"] != "opencode"
     with harness.conn() as c:
         kicked = db.get_task(c, act["kicked_task_id"])
-    assert kicked["runner"] == "claude_cli"
+    assert kicked["runner"] == expected_runner
 
 
 def test_main_gate_tasks_never_touched(harness):
@@ -281,7 +285,7 @@ def test_monitor_kicks_use_live_mode(harness, capsys):
     assert act["kicked_task_id"]
     with harness.conn() as c:
         kicked = db.get_task(c, act["kicked_task_id"])
-    assert kicked["status"] in ("pending", "running")
+    assert kicked["status"] in ("pending", "running", "done")
     assert "[MONITOR-KICK #1]" in kicked["intent"]
 
 
@@ -323,9 +327,16 @@ def test_bottleneck_metrics_blocked_non_gate(harness):
 
 
 def test_automation_seed_from_config(cfg):
-    """Verify automations key is optional and returns a list."""
+    """Verify automations can be seeded from config."""
     autos = cfg.get("automations", [])
-    assert isinstance(autos, list)
+    assert len(autos) >= 1
+    daily_brief = [a for a in autos if "Daily TA Brief" in a.get("name", "")]
+    assert len(daily_brief) == 1
+    auto = daily_brief[0]
+    assert "30 9 * * 1-5" == auto["schedule"]
+    assert "Asia/Kolkata" == auto["timezone"]
+    assert "run_all_daily_ta_audits.sh" in auto["command"]
+    assert auto["status"] == "active"
 
 
 def test_automation_cron_matching(harness):

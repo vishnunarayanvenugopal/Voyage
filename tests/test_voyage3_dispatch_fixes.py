@@ -65,7 +65,6 @@ def test_track_context_appended_to_llm_intent(harness):
         "track context section missing from worker intent")
 
 
-@pytest.mark.skip(reason="team-context/ not included in public export")
 def test_mandatory_rules_appended_to_llm_intent(harness):
     """team/mandatory_rules.md content must appear in worker intent."""
     captured = _stub_llm(harness)

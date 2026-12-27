@@ -53,7 +53,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = self.path.split("?", 1)[0]
-        if path in ("/", "/index.html"):
+        if path in ("/", "/index.html", "/topology"):
             return self._send_file("index.html", "text/html; charset=utf-8")
         if path == "/healthz":
             return self._send_json(200, {"ok": True})
@@ -87,8 +87,10 @@ class Handler(BaseHTTPRequestHandler):
         except json.JSONDecodeError:
             return self._send_json(400, {"error": "invalid JSON"})
         # SSE streaming endpoint: use text/event-stream response
+        hdrs = dict(self.headers)
         if path == "/api/chat/stream":
-            status, payload = get_harness().route("POST", path, body)
+            status, payload = get_harness().route("POST", path, body,
+                                                  headers=hdrs)
             return self._send_sse(status, payload)
         hdrs = dict(self.headers)
         status, payload = get_harness().route("POST", path, body, headers=hdrs)

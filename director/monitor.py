@@ -15,7 +15,7 @@ import time
 from collections import deque
 from datetime import datetime, timezone
 
-from . import db, notify
+from . import db, notify, train
 from .runners import _resolve_model
 from .telemetry import heartbeat_age_s
 
@@ -47,6 +47,52 @@ def _norm_line(line) -> str:
     return " ".join(str(line or "").split()).lower()
 
 
+def _cfg_float(cfg, key, default=0.0):
+    raw = (cfg or {}).get(key)
+    if raw in (None, ""):
+        return default
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return default
+
+
+def _parse_ts(value):
+    """Parse an ISO-8601 UTC timestamp (or numeric epoch) into epoch seconds."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = str(value).strip()
+    try:
+        return float(text)
+    except ValueError:
+        pass
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except (ValueError, TypeError):
+        return None
+
+
+def _age_s(value, now_ts):
+    ts = _parse_ts(value)
+    if ts is None:
+        return None
+    return max(0.0, float(now_ts) - ts)
+
+
+def _fmt_elapsed(seconds) -> str:
+    secs = max(0, int(float(seconds or 0)))
+    if secs >= 3600:
+        return f"{secs // 3600}h {(secs % 3600) // 60}m"
+    if secs >= 60:
+        return f"{secs // 60}m {secs % 60}s"
+    return f"{secs}s"
+
+
 class AgentMonitor:
     """Scans for stuck/looping/premature/blocked work and kicks it forward."""
 
@@ -63,8 +109,39 @@ class AgentMonitor:
         self.silent_hang_s = float(raw_silent) if raw_silent is not None else None
         self.loop_repeat_threshold = int(self.cfg.get("loop_repeat_threshold") or 0)
         self.max_kicks_per_task = int(self.cfg.get("max_kicks_per_task") or 0)
+        team_cfg = ((getattr(harness, "config", {}) or {}).get("team") or {})
+        try:
+            self.max_continuations = int(
+                self.cfg.get("max_continuations")
+                or team_cfg.get("max_continuations") or 3)
+        except (TypeError, ValueError):
+            self.max_continuations = 3
+        if self.max_continuations <= 0:
+            self.max_continuations = 3
+        raw_conc = self.cfg.get("max_concurrent_workers")
+        try:
+            self.max_concurrent_workers = (
+                int(raw_conc) if raw_conc not in (None, "") else 2)
+        except (TypeError, ValueError):
+            self.max_concurrent_workers = 2
+        if self.max_concurrent_workers < 0:
+            self.max_concurrent_workers = 2
+        # In test mode (no live execution), disable the concurrency guard
+        # so that tests can verify kick behavior without being throttled
+        if os.environ.get("CAPTAIN_DISABLE_LIVE"):
+            self.max_concurrent_workers = 0
         self.orphan_patterns = list(self.cfg.get("orphan_patterns") or [])
         self.unmet_target_patterns = list(self.cfg.get("unmet_target_patterns") or [])
+        self.max_load_per_cpu = _cfg_float(self.cfg, "max_load_per_cpu", 0.0)
+        self.max_kick_age_s = _cfg_float(self.cfg, "max_kick_age_s", 0.0)
+        self.orphan_grace_s = _cfg_float(self.cfg, "orphan_grace_s", 15.0)
+        self.milestone_pulse_s = _cfg_float(self.cfg, "milestone_pulse_s", 0.0)
+        self.quota_cooldown_s = _cfg_float(self.cfg, "quota_cooldown_s", 1800.0)
+        self.quota_patterns = list(self.cfg.get("quota_patterns") or [])
+        # runner_id -> cooldown_until epoch seconds (quota circuit-breaker)
+        self.runner_cooldowns: dict[str, float] = {}
+        # run_id -> last milestone pulse epoch seconds
+        self._last_pulse_ts: dict[str, float] = {}
         self.last_tick = None
         self.total_kicks = 0
         self.recent_actions = deque(maxlen=50)
@@ -75,6 +152,10 @@ class AgentMonitor:
         # idle/stall alerts: track last-seen state to notify once per state change
         self._idle_alerted: set[str] = set()   # track_ids currently alerted idle
         self._stall_alerted: set[str] = set()  # task_ids currently alerted stalled
+        # concurrency guard bookkeeping for the current tick
+        self._tick_active = False
+        self._tick_initial_live = 0
+        self._tick_kicks = 0
 
     # ---- lifecycle / status -------------------------------------------
     def status(self) -> dict:
@@ -90,8 +171,18 @@ class AgentMonitor:
             "silent_hang_s": self.silent_hang_s,
             "loop_repeat_threshold": self.loop_repeat_threshold,
             "max_kicks_per_task": self.max_kicks_per_task,
+            "max_continuations": self.max_continuations,
+            "max_concurrent_workers": self.max_concurrent_workers,
             "orphan_patterns": list(self.orphan_patterns),
             "unmet_target_patterns": list(self.unmet_target_patterns),
+            "max_load_per_cpu": self.max_load_per_cpu,
+            "max_kick_age_s": self.max_kick_age_s,
+            "orphan_grace_s": self.orphan_grace_s,
+            "milestone_pulse_s": self.milestone_pulse_s,
+            "quota_cooldown_s": self.quota_cooldown_s,
+            "quota_patterns": list(self.quota_patterns),
+            "load_paused": self._load_paused(),
+            "runner_cooldowns": self._active_cooldowns(),
             "running": bool(self._thread and self._thread.is_alive()),
         }
 
@@ -153,6 +244,50 @@ class AgentMonitor:
             return False
         blob = " ".join(str(task.get(k) or "") for k in ("title", "intent"))
         return "[MONITOR-KICK" in blob.upper()
+
+    def _goal_can_continue(self, task) -> bool:
+        """Bounded segment continuation for durable goal-linked tasks.
+
+        Legacy non-goal kick tasks keep the 1-hop ban; goal-linked tasks may
+        continue up to ``min(goal.max_continuations, monitor.max_continuations)``
+        segments, after which the goal is escalated (never silently dropped).
+        """
+        goal_id = (task or {}).get("goal_id")
+        if not goal_id:
+            return False
+        with self.h.conn() as c:
+            goal = db.get_goal(c, goal_id)
+            if not goal or goal.get("status") not in (
+                    "active", "verifying", "done"):
+                return False
+            try:
+                goal_limit = int(goal.get("max_continuations")
+                                 or self.max_continuations)
+            except (TypeError, ValueError):
+                goal_limit = self.max_continuations
+            limit = max(1, min(goal_limit, self.max_continuations))
+            used = db.count_goal_continuations(c, goal_id)
+            if used >= limit:
+                db.create_escalation(
+                    c, goal_id=goal_id, task_id=task.get("id"), kind="budget",
+                    question=(f"continuation cap reached ({used}/{limit}) for "
+                              f"goal {goal.get('title') or goal_id}"))
+                db.update_goal(c, goal_id, status="escalated")
+                return False
+            if goal.get("status") == "done":
+                db.update_goal(c, goal_id, status="active")
+            return True
+
+    def _goal_scope(self, task) -> tuple[list[str], str, str, int]:
+        files = []
+        try:
+            files = self.h._normalize_files(None, (task or {}).get("scope_json"))
+        except Exception:
+            files = []
+        branch = str((task or {}).get("branch") or "")
+        namespace = str((task or {}).get("namespace") or "")
+        seg = int((task or {}).get("segment_index") or 0)
+        return files, branch, namespace, seg
 
     def _is_protected(self, task, handoff=None) -> bool:
         """Never auto-kick gated work ([MAIN-GATE] / requires_gate=True)."""
@@ -280,6 +415,41 @@ class AgentMonitor:
         llm = self._maybe_llm_diagnosis(base, anomaly)
         return llm or base
 
+    def _recent_error_lines(self, c, run_id=None, task_id=None, limit=5):
+        """Latest distinct error-ish human lines from agent_events."""
+        rows = []
+        if run_id:
+            rows = c.execute(
+                "SELECT kind, line FROM agent_events WHERE run_id=? "
+                "ORDER BY id DESC LIMIT 200", (run_id,)).fetchall()
+        if not rows and task_id:
+            row = c.execute(
+                "SELECT run_id FROM agent_runs WHERE task_id=? "
+                "ORDER BY COALESCE(finished_at, started_at) DESC, rowid DESC "
+                "LIMIT 1", (task_id,)).fetchone()
+            if row and row["run_id"]:
+                rows = c.execute(
+                    "SELECT kind, line FROM agent_events WHERE run_id=? "
+                    "ORDER BY id DESC LIMIT 200", (row["run_id"],)).fetchall()
+        out: list[str] = []
+        for row in rows:
+            kind = str(row["kind"] or "")
+            if kind in _LIFECYCLE_KINDS:
+                continue
+            line = " ".join(str(row["line"] or "").split())
+            if not line or line.startswith("phase ->"):
+                continue
+            if self._is_json_line(line):
+                continue
+            if not self._is_error_line(line, kind):
+                continue
+            snippet = line[:200]
+            if snippet not in out:
+                out.append(snippet)
+            if len(out) >= limit:
+                break
+        return out
+
     def _maybe_llm_diagnosis(self, base, anomaly):
         """Optional 1-line live diagnosis via the configured lightweight runner."""
         if os.environ.get("CAPTAIN_DISABLE_LIVE"):
@@ -316,12 +486,321 @@ class AgentMonitor:
         except Exception:
             return None
 
+    # ---- orphan reconciliation ----------------------------------------
+    def reconcile_orphans(self, now_ts=None, *, enforce_in_tests=False) -> list[str]:
+        """Close unfinished runs that have no live handle (crashed workers).
+
+        Skipped in hermetic test mode unless ``enforce_in_tests`` is set so
+        synthetic active runs used by unit tests are not reaped.
+        """
+        if os.environ.get("CAPTAIN_DISABLE_LIVE") and not enforce_in_tests:
+            return []
+        now_ts = time.time() if now_ts is None else float(now_ts)
+        live = set((getattr(self.h, "live_runs", {}) or {}).keys())
+        reconciled: list[str] = []
+        resume_tasks: list[tuple[dict, str]] = []
+        finished_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_ts))
+        with self.h.conn() as c:
+            rows = c.execute(
+                "SELECT run_id, started_at, task_id FROM agent_runs "
+                "WHERE finished_at IS NULL").fetchall()
+            for row in rows:
+                rid = row["run_id"]
+                if not rid or rid in live:
+                    continue
+                age = _age_s(row["started_at"], now_ts)
+                if age is None or age <= self.orphan_grace_s:
+                    continue
+                cur = c.execute(
+                    "UPDATE agent_runs SET finished_at=?, exit_code=?, "
+                    "outcome=?, duration_s=? "
+                    "WHERE run_id=? AND finished_at IS NULL",
+                    (finished_iso, -1, "interrupted", float(age), rid))
+                if cur.rowcount:
+                    c.execute(
+                        "INSERT INTO agent_events(run_id,ts,kind,phase,line,stream) "
+                        "VALUES(?,?,?,?,?,?)",
+                        (rid, finished_iso, "orphan_reconciled", "monitor",
+                         f"orphan reconciled after {age:.0f}s with no live handle",
+                         "monitor"))
+                    reconciled.append(rid)
+                    tid = row["task_id"]
+                    task = db.get_task(c, tid) if tid else None
+                    if task and task.get("goal_id"):
+                        goal = db.get_goal(c, task["goal_id"])
+                        if goal and goal.get("status") in ("active", "verifying"):
+                            db.create_checkpoint(
+                                c, goal_id=task["goal_id"], task_id=tid,
+                                run_id=rid, kind="boot",
+                                summary=(f"boot reconcile: interrupted run {rid} "
+                                         f"after {age:.0f}s"),
+                                state={"status": "interrupted", "run_id": rid,
+                                       "files": self._goal_scope(task)[0],
+                                       "segment_index": int(
+                                           task.get("segment_index") or 0)})
+                            resume_tasks.append((task, rid))
+            c.commit()
+        for task, rid in resume_tasks:
+            try:
+                self._resume_goal_task(task, rid)
+            except Exception:
+                pass
+        return reconciled
+
+    def _resume_goal_task(self, task: dict, run_id: str | None = None) -> str | None:
+        """Create the next segment for an interrupted goal-linked task."""
+        if not task or not task.get("goal_id"):
+            return None
+        if not self._goal_can_continue(task):
+            return None
+        goal_id = task["goal_id"]
+        files, branch, namespace, parent_seg = self._goal_scope(task)
+        child_seg = parent_seg + 1
+        original = task.get("intent") or task.get("title") or ""
+        intent = (f"[BOOT-RESUME] Resuming interrupted goal segment "
+                  f"#{parent_seg + 1} after orphan reconciliation.\n\n"
+                  f"Original task ({task.get('id')}): {original}")
+        hermetic = bool(os.environ.get("CAPTAIN_DISABLE_LIVE"))
+        try:
+            res = self.h.dispatch(
+                intent=intent, track_id=task.get("track_id"),
+                sub_track_id=task.get("sub_track_id"),
+                runner=task.get("runner") or self.h._default_worker_runner(),
+                branch=branch, namespace=namespace,
+                files=files if files else None,
+                dry_run=hermetic,
+                mode=("dry_run" if hermetic else "live"),
+                async_bg=(not hermetic),
+                goal_id=goal_id, segment_index=child_seg,
+                actor=task.get("person_id") or self.h.person_id)
+            if isinstance(res, dict) and res.get("ok"):
+                with self.h.conn() as c:
+                    db.update_goal(c, goal_id, wave_index=child_seg,
+                                   status="active")
+                return res.get("task_id")
+        except Exception:
+            pass
+        return None
+
+    # ---- host load circuit-breaker ------------------------------------
+    def _load_paused(self) -> bool:
+        if self.max_load_per_cpu <= 0:
+            return False
+        if os.environ.get("CAPTAIN_DISABLE_LIVE"):
+            return False
+        try:
+            load1 = float(os.getloadavg()[0])
+            cpus = os.cpu_count() or 4
+            return load1 > (cpus * self.max_load_per_cpu)
+        except Exception:
+            return False
+
+    # ---- runner quota cooldown circuit-breaker ------------------------
+    def is_quota_text(self, text) -> bool:
+        if not self.quota_patterns:
+            return False
+        return bool(_match_any(self.quota_patterns, text))
+
+    def note_quota(self, runner_id, now_ts=None) -> float | None:
+        """Place runner on cooldown when a quota/rate-limit message is seen."""
+        if not runner_id or self.quota_cooldown_s <= 0:
+            return None
+        now_ts = time.time() if now_ts is None else float(now_ts)
+        until = now_ts + self.quota_cooldown_s
+        prev = self.runner_cooldowns.get(runner_id)
+        if prev is None or until > prev:
+            self.runner_cooldowns[runner_id] = until
+        return until
+
+    def _active_cooldowns(self, now_ts=None) -> dict[str, float]:
+        now_ts = time.time() if now_ts is None else float(now_ts)
+        return {r: until for r, until in self.runner_cooldowns.items()
+                if until > now_ts}
+
+    def record_reroute(self, old_runner, new_runner, reason) -> dict | None:
+        ts = db.now()
+        line = f"runner reroute: {old_runner} -> {new_runner} ({reason})"
+        try:
+            with self.h.conn() as c:
+                db.add_event(c, run_id=f"reroute-{old_runner}", kind="reroute",
+                             phase="dispatch", line=line, stream="monitor")
+        except Exception:
+            pass
+        action = {"ts": ts, "kind": "reroute", "from": old_runner,
+                  "to": new_runner, "reason": reason, "line": line}
+        self.recent_actions.append(action)
+        return action
+
+    def reroute_if_cooldown(self, runner, *, now_ts=None, record=True):
+        """Return (runner, rerouted_from) shifting off a cooled-down runner."""
+        now_ts = time.time() if now_ts is None else float(now_ts)
+        active = self._active_cooldowns(now_ts)
+        if not runner or runner not in active:
+            return runner, None
+        try:
+            ids = list(self.h.registry.ids())
+        except Exception:
+            ids = []
+        tier = ((getattr(self.h, "config", {}) or {}).get("program") or {}
+                ).get("tiering") or {}
+        candidates: list[str] = []
+        for key in ("worker_runner", "plan_runner"):
+            cand = tier.get(key)
+            if (cand and cand != runner and cand not in active
+                    and cand not in candidates
+                    and (not ids or cand in ids)):
+                candidates.append(cand)
+        for cand in ids:
+            if (cand != runner and cand not in active
+                    and cand not in candidates):
+                candidates.append(cand)
+        if not candidates:
+            return runner, None
+        chosen = candidates[0]
+        if record:
+            self.record_reroute(runner, chosen, "quota cooldown active")
+        return chosen, runner
+
+    def _quota_runner_from(self, run=None, task=None, handoff=None):
+        for src, key in ((handoff, "runner"), (run, "runner_id"),
+                         (task, "runner")):
+            if src and src.get(key):
+                return src.get(key)
+        return None
+
+    def _scan_quota_cooldown(self, run=None, task=None, handoff=None,
+                             extra_text="", now_ts=None) -> bool:
+        text = "\n".join(str(x or "") for x in (
+            (handoff or {}).get("summary"),
+            (handoff or {}).get("status"),
+            (run or {}).get("last_line"),
+            (run or {}).get("stall_reason"),
+            (task or {}).get("whats_done"),
+            (task or {}).get("whats_next"),
+            extra_text))
+        if not self.is_quota_text(text):
+            return False
+        runner_id = self._quota_runner_from(run=run, task=task, handoff=handoff)
+        if runner_id:
+            self.note_quota(runner_id, now_ts=now_ts)
+            return True
+        return False
+
+    # ---- milestone progress pulse -------------------------------------
+    @staticmethod
+    def _is_json_line(line) -> bool:
+        text = str(line or "").strip()
+        if not text:
+            return False
+        if text[0] in "{[":
+            return True
+        return False
+
+    def _latest_human_line(self, c, run) -> str:
+        """Latest clean human-readable status line (never raw JSON)."""
+        rid = run.get("run_id")
+        candidates = []
+        if rid:
+            rows = c.execute(
+                "SELECT kind, line FROM agent_events WHERE run_id=? "
+                "ORDER BY id DESC LIMIT 60", (rid,)).fetchall()
+            for row in rows:
+                kind = str(row["kind"] or "")
+                if kind in _LIFECYCLE_KINDS or kind in (
+                        "monitor_kick", "milestone_pulse", "orphan_reconciled"):
+                    continue
+                candidates.append(row["line"])
+        candidates.append(run.get("last_line"))
+        for raw in candidates:
+            line = " ".join(str(raw or "").split())
+            if not line or line.startswith("phase ->"):
+                continue
+            if self._is_json_line(line):
+                continue
+            try:
+                import json as _json
+                val = _json.loads(line)
+                if isinstance(val, (dict, list)):
+                    continue
+            except Exception:
+                pass
+            return line[:200]
+        return "working (no status line yet)"
+
+    def _maybe_pulse(self, c, run, now_ts, task) -> dict | None:
+        if self.milestone_pulse_s <= 0:
+            return None
+        rid = run.get("run_id")
+        if not rid:
+            return None
+        base = self._last_pulse_ts.get(rid)
+        if base is None:
+            base = _parse_ts(run.get("started_at"))
+            if base is None:
+                base = _parse_ts(run.get("heartbeat_at"))
+        if base is None:
+            return None
+        elapsed = max(0.0, float(now_ts) - float(base))
+        if elapsed < self.milestone_pulse_s:
+            return None
+        task_title = (task or {}).get("title") or run.get("task_id") or rid
+        phase = run.get("phase") or "working"
+        status_line = self._latest_human_line(c, run)
+        started = _parse_ts(run.get("started_at"))
+        total_elapsed = (max(0.0, float(now_ts) - started)
+                         if started is not None else elapsed)
+        person_id = ((task or {}).get("person_id") or run.get("person_id")
+                     or getattr(self.h, "person_id", None))
+        project_id = ((task or {}).get("project_id") or run.get("project_id")
+                      or getattr(self.h, "project_id", None))
+        content = notify.format_milestone_pulse(
+            task_title=task_title, phase=phase, elapsed_s=total_elapsed,
+            status_line=status_line)
+        thread_id = notify.notify_milestone_pulse(
+            c, run_id=rid, task_id=(task or {}).get("id"),
+            task_title=task_title, person_id=person_id,
+            project_id=project_id, phase=phase,
+            elapsed_s=total_elapsed, status_line=status_line,
+            content=content)
+        self._last_pulse_ts[rid] = float(now_ts)
+        return {"ts": db.now(), "run_id": rid,
+                "task_id": (task or {}).get("id"), "thread_id": thread_id,
+                "phase": phase, "elapsed_s": round(total_elapsed, 1),
+                "status_line": status_line, "content": content}
+
+    # ---- concurrency guard --------------------------------------------
+    def _live_worker_count(self) -> int:
+        """Number of currently live (unfinished) agent runs across the host."""
+        try:
+            with self.h.conn() as c:
+                row = c.execute(
+                    "SELECT COUNT(*) n FROM agent_runs "
+                    "WHERE finished_at IS NULL").fetchone()
+                return int(row["n"] or 0)
+        except Exception:
+            return 0
+
+    def _can_kick(self) -> bool:
+        """Never start more workers than max_concurrent_workers (0 = unlimited)."""
+        if self._load_paused():
+            return False
+        if self.max_concurrent_workers < 0:
+            return False
+        if self.max_concurrent_workers == 0:
+            return True
+        live = self._live_worker_count()
+        if self._tick_active:
+            effective = max(live, self._tick_initial_live + self._tick_kicks)
+        else:
+            effective = live
+        return effective < self.max_concurrent_workers
+
     # ---- kick / auto-reroute ------------------------------------------
     def _pick_kick_runner(self, task, handoff, runners, runner):
-        """Reroute to the default worker runner when the previous runner failed."""
-        default = self.h._default_worker_runner()
-        if runner == default or default not in runners:
-            return runner
+        """Reroute off cooled-down or previously failed runners."""
+        alt, _old = self.reroute_if_cooldown(runner, record=False)
+        if alt != runner:
+            return alt
         summary = str((handoff or {}).get("summary") or "").lower()
         runner_failed = (
             ("exit=" in summary and "exit=0" not in summary)
@@ -329,10 +808,26 @@ class AgentMonitor:
             or "unexpectedstatus: 500" in summary
             or "not configured" in summary
         )
-        return default if runner_failed else runner
+        if not runner_failed:
+            return runner
+        active = self._active_cooldowns()
+        # Try to find an alternative runner that's NOT the failed one
+        alternatives = [r for r in runners
+                        if r != runner and r not in active]
+        if not alternatives:
+            return runner
+        # Prefer configured tiering fallbacks, then first healthy alternative
+        tier = (self.h.config.get("program") or {}).get("tiering") or {}
+        for key in ("worker_runner", "plan_runner"):
+            pick = tier.get(key)
+            if pick and pick in alternatives:
+                return pick
+        return alternatives[0] if alternatives else runner
 
     def _kick(self, task, anomaly, run_id=None):
         if not task or not task.get("id"):
+            return None
+        if not self._can_kick():
             return None
         task_id = task["id"]
         with self.h.conn() as c:
@@ -340,20 +835,30 @@ class AgentMonitor:
             handoff = self._latest_handoff(c, task_id)
         if not fresh:
             return None
+        goal_id = fresh.get("goal_id")
         if self._is_kick_task(fresh):
-            # Never fork a kick of a kick (unbounded kick-tree storm when the
-            # follow-up hands back status=blocked). Still reap a hung run.
-            if anomaly.get("kill") and run_id:
-                try:
-                    self.h._kill_run(run_id, outcome="killed")
-                except Exception:
-                    pass
-            return None
+            # Legacy non-goal kick follow-ups keep the 1-hop ban; goal-linked
+            # segments may continue up to the bounded max_continuations cap.
+            if not self._goal_can_continue(fresh):
+                if anomaly.get("kill") and run_id:
+                    try:
+                        self.h._kill_run(run_id, outcome="killed")
+                    except Exception:
+                        pass
+                return None
         if self._is_protected(fresh, handoff):
             return None
         kick_count = int(fresh.get("kick_count") or 0)
         if self.max_kicks_per_task <= 0 or kick_count >= self.max_kicks_per_task:
             return None
+        if goal_id and not self._is_kick_task(fresh):
+            if not self._goal_can_continue(fresh):
+                if anomaly.get("kill") and run_id:
+                    try:
+                        self.h._kill_run(run_id, outcome="killed")
+                    except Exception:
+                        pass
+                return None
 
         if anomaly.get("kill") and run_id:
             try:
@@ -364,18 +869,69 @@ class AgentMonitor:
         diagnosis = self._diagnose(anomaly, fresh)
         new_count = kick_count + 1
         runners = set(self.h.registry.ids())
-        runner = (fresh.get("runner") if fresh.get("runner") in runners
-                  else self.h._default_worker_runner())
-        runner = self._pick_kick_runner(fresh, handoff, runners, runner)
+        requested_runner = (fresh.get("runner") if fresh.get("runner") in runners
+                            else self.h._default_worker_runner())
+        runner = self._pick_kick_runner(fresh, handoff, runners,
+                                        requested_runner)
+        if runner != requested_runner:
+            reason = ("quota cooldown active"
+                      if requested_runner in self._active_cooldowns()
+                      else "previous runner failed")
+            self.record_reroute(requested_runner, runner, reason)
+        with self.h.conn() as c:
+            err_lines = self._recent_error_lines(c, run_id=run_id,
+                                                 task_id=task_id)
+        anomaly_type = anomaly.get("type") or "unknown"
+        cc_lines = [
+            "[COURSE-CORRECTION]",
+            f"Anomaly: {anomaly_type} — {anomaly.get('detail') or ''}".strip(),
+            "Recent error lines:",
+        ]
+        if err_lines:
+            cc_lines.extend(f"- {line}" for line in err_lines)
+        else:
+            cc_lines.append("- (none captured; see diagnosis above)")
+        cc_lines.append(
+            "Directive: Do not repeat the failing approach. Change strategy, "
+            "verify deliverables with concrete evidence, and only exit after "
+            "the deliverables are confirmed.")
         original = fresh.get("intent") or fresh.get("title") or ""
         intent = (f"[MONITOR-KICK #{new_count}] {diagnosis}\n\n"
-                  f"Original task ({task_id}): {original}")
+                  + "\n".join(cc_lines)
+                  + f"\n\nOriginal task ({task_id}): {original}")
+        goal_files, goal_branch, goal_ns, parent_seg = self._goal_scope(fresh)
+        child_seg = parent_seg + 1 if goal_id else 0
+        if goal_id:
+            redact = getattr(getattr(self.h, "policy", None), "redact", None)
+            summary_txt = diagnosis
+            if callable(redact):
+                summary_txt = redact(summary_txt)
+            try:
+                with self.h.conn() as c:
+                    db.create_checkpoint(
+                        c, goal_id=goal_id, task_id=task_id, run_id=run_id,
+                        kind=("kill" if anomaly.get("kill") else
+                              ("too_long" if anomaly_type == "too_long"
+                               else "partial")),
+                        summary=summary_txt[:1200],
+                        state={"anomaly": anomaly_type,
+                               "detail": anomaly.get("detail") or "",
+                               "error_lines": err_lines,
+                               "next_actions": [diagnosis],
+                               "files": goal_files,
+                               "segment_index": parent_seg})
+                    db.update_goal(c, goal_id, wave_index=child_seg)
+            except Exception:
+                pass
         kicked_task = None
         try:
             res = self.h.dispatch(
                 intent=intent, track_id=fresh.get("track_id"),
                 sub_track_id=fresh.get("sub_track_id"), runner=runner,
-                branch="", dry_run=False, async_bg=True,
+                branch=goal_branch, dry_run=False,
+                async_bg=True, namespace=goal_ns,
+                files=goal_files if goal_files else None,
+                goal_id=goal_id, segment_index=child_seg,
                 actor=fresh.get("person_id") or self.h.person_id)
             if isinstance(res, dict) and res.get("ok"):
                 kicked_task = res.get("task_id")
@@ -390,7 +946,11 @@ class AgentMonitor:
                         title=intent[:80], intent=intent, runner=runner,
                         status="pending",
                         person_id=fresh.get("person_id") or self.h.person_id,
-                        project_id=fresh.get("project_id") or self.h.project_id)
+                        project_id=fresh.get("project_id") or self.h.project_id,
+                        branch=goal_branch,
+                        namespace=goal_ns,
+                        scope_json=goal_files if goal_files else [],
+                        goal_id=goal_id, segment_index=child_seg)
             except Exception:
                 kicked_task = None
 
@@ -425,6 +985,8 @@ class AgentMonitor:
                 run_id=run_id, anomaly=anomaly.get("type"), wait_s=wait_s,
                 runner=runner, kick_count=new_count, diagnosis=diagnosis)
         self.total_kicks += 1
+        if self._tick_active:
+            self._tick_kicks += 1
         self.recent_actions.append(action)
         return action
 
@@ -525,6 +1087,9 @@ class AgentMonitor:
         actions = []
         seen_tasks = set()
         automation_runs = []
+        self._tick_active = True
+        self._tick_kicks = 0
+        self._tick_initial_live = self._live_worker_count()
         try:
             now_dt = datetime.fromtimestamp(now_ts, tz=timezone.utc)
             with self.h.conn() as c:
@@ -536,6 +1101,21 @@ class AgentMonitor:
         except Exception:
             pass
 
+        reconciled = []
+        try:
+            reconciled = self.reconcile_orphans(now_ts=now_ts)
+        except Exception:
+            reconciled = []
+        train_advanced = []
+        try:
+            with self.h.conn() as c:
+                tr = train.tick(c, getattr(self.h, "config", {}) or {},
+                                now_ts=now_ts,
+                                project_id=getattr(self.h, "project_id", None) or "")
+            train_advanced = tr.get("advanced") or []
+        except Exception:
+            train_advanced = []
+
         with self.h.conn() as c:
             active = db.active_runs(c)
             blocked_tasks = [t for t in db.list_tasks(
@@ -545,6 +1125,47 @@ class AgentMonitor:
                 "SELECT * FROM agent_runs WHERE finished_at IS NOT NULL "
                 "AND task_id IS NOT NULL "
                 "ORDER BY finished_at DESC, rowid DESC LIMIT 200").fetchall()]
+
+        # 0a: 5-minute milestone progress pulse per active run
+        pulses = []
+        if self.milestone_pulse_s > 0 and active:
+            with self.h.conn() as c:
+                for run in active:
+                    tid = run.get("task_id")
+                    task = db.get_task(c, tid) if tid else None
+                    try:
+                        p = self._maybe_pulse(c, run, now_ts, task)
+                    except Exception:
+                        p = None
+                    if p:
+                        pulses.append(p)
+            active_ids = {r.get("run_id") for r in active}
+            self._last_pulse_ts = {
+                k: v for k, v in self._last_pulse_ts.items()
+                if k in active_ids}
+
+        # 0b: quota / rate-limit pattern detection -> runner cooldown
+        with self.h.conn() as c:
+            for run in finished:
+                tid = run.get("task_id")
+                task = db.get_task(c, tid) if tid else None
+                handoff = self._latest_handoff(c, tid) if tid else None
+                try:
+                    self._scan_quota_cooldown(
+                        run=run, task=task, handoff=handoff, now_ts=now_ts)
+                except Exception:
+                    pass
+            for task in blocked_tasks:
+                tid = task.get("id")
+                if not tid:
+                    continue
+                handoff = self._latest_handoff(c, tid)
+                run = self._latest_run(c, tid)
+                try:
+                    self._scan_quota_cooldown(
+                        run=run, task=task, handoff=handoff, now_ts=now_ts)
+                except Exception:
+                    pass
 
         # 1 + 2: active runs (too long / silent / orphan / looping)
         for run in active:
@@ -668,6 +1289,11 @@ class AgentMonitor:
                 run = self._latest_run(c, tid)
             if not fresh or self._is_protected(fresh, handoff):
                 continue
+            if self.max_kick_age_s > 0:
+                ref_ts = fresh.get("updated_at") or fresh.get("created_at")
+                age = _age_s(ref_ts, now_ts)
+                if age is not None and age > self.max_kick_age_s:
+                    continue
             reason = self._blocked_reason(fresh, handoff, run)
             anomaly = {
                 "type": "blocked_non_gate",
@@ -752,6 +1378,8 @@ class AgentMonitor:
                                              status=task.get("status"))
 
         self.last_tick = db.now()
+        live_workers = self._live_worker_count()
+        self._tick_active = False
         return {
             "ok": True,
             "last_tick": self.last_tick,
@@ -763,4 +1391,11 @@ class AgentMonitor:
             "enabled": self.enabled,
             "interval_s": self.interval_s,
             "total_kicks": self.total_kicks,
+            "live_workers": live_workers,
+            "max_concurrent_workers": self.max_concurrent_workers,
+            "reconciled_orphans": reconciled,
+            "train_advanced": train_advanced,
+            "pulses": pulses,
+            "load_paused": self._load_paused(),
+            "runner_cooldowns": self._active_cooldowns(now_ts),
         }

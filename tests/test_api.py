@@ -136,7 +136,7 @@ def test_reroute_endpoint(harness):
                            runner_id="aihub", model="default")
     s, body = harness.route("POST", f"/api/agents/{rid}/reroute", {})
     assert s == 200 and body["ok"]
-    assert body["rerouted_to"] == "claude_cli"
+    assert body["rerouted_to"] == "opencode"
     assert body["dispatch"]["ok"]
     with harness.conn() as c:
         row = db.get_run(c, rid)

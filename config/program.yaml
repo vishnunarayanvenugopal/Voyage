@@ -4,14 +4,14 @@
 
 program:
   name: "VOYAGE"
-  navigator: "Captain"
+  navigator: "Vishnu"
   budget_usd: 200.0
   currency: USD
   orchestrator_runner: aihub
   orchestrator_timeout_s: 30
   tiering:
     plan_runner: aihub
-    worker_runner: claude_cli
+    worker_runner: opencode
     light_runner: bash
 
 # Projects list: each entry scopes tracks/tasks/threads/decisions/topology.
@@ -41,25 +41,25 @@ runners:
     chat_model_alias: haiku
     cli_flags: [-p, --permission-mode, bypassPermissions, --output-format, stream-json]
     env:
-      CLAUDE_CONFIG_DIR: ~/.claude
+      CLAUDE_CONFIG_DIR: ~/.claude-team
       CLAUDE_CODE_USE_BEDROCK: "0"
     cost_category: llm
     enabled: true
   - id: opencode
-    label: "OpenCode CLI"
+    label: "AIHub OpenCode CLI"
     type: opencode_cli
     bin: opencode
     cost_category: llm
     enabled: true
     run_flags: [run, -m, "{model}", --format, json, --log-level, error]
     models:
-      coder: vendor/vendor/coder
-      reasoner: vendor/vendor/reasoner
-      chat: vendor/vendor/chat
+      coder: opencode/coder
+      reasoner: opencode/reasoner
+      chat: opencode/chat
     default_model: coder
     chat_model_alias: chat
   - id: helix_v1
-    label: "OpenAI-compat raw /v1"
+    label: "Helix raw /v1"
     type: openai_compatible
     base_url_env: HELIX_BASE_URL
     api_key_env: HELIX_API_KEY
@@ -67,11 +67,11 @@ runners:
     cost_category: llm
     enabled: true
   - id: aihub
-    label: "Generic / OpenCode"
+    label: "AIHub / OpenCode"
     type: openai_compatible
     base_url_env: AIHUB_BASE_URL
     api_key_env: AIHUB_API_KEY
-    model: vendor/vendor/chat
+    model: opencode/chat
     cost_category: llm
     enabled: true
   - id: bash
@@ -85,15 +85,15 @@ policy:
   max_turns: 8
   max_retries: 2
   max_budget_usd_per_task: 10.0
-  context_ceiling_tokens: 40000
+  context_ceiling_tokens: 25000
   allowed_branches: [develop, dev, staging]
   protected_branches: [main, master, production, prod]
   gate_required_for: [main, master, production, prod]
-  shim_dir: ~/.config/command-shims
-  # preflight_script: /path/to/ensure_dev_kube.sh
+  shim_dir: ~/.config/context_control_plane/command-shims
+  preflight_script: ./scripts/ensure_dev_kube.sh
   dev_branches: [develop, dev]
-  dev_namespaces: [dev-namespace, workspace]
-  protected_namespaces: [staging-namespace, production]
+  dev_namespaces: [service-isolation-test-dev, agentic-workspace]
+  protected_namespaces: [service-isolation-test, production]
   approval_env: {k8s: K8S_APPROVAL_REASON, git: GIT_APPROVAL_REASON}
   standing_dev_approval: true
   stall_patterns:
@@ -134,16 +134,50 @@ monitor:
   silent_hang_s: 180
   loop_repeat_threshold: 3
   max_kicks_per_task: 3
+  max_continuations: 3
+  max_concurrent_workers: 2
   orphan_patterns: ["waiting for 1 background job"]
   unmet_target_patterns: ["NOT MET", "Gate: NO-GO", "status=failed"]
+  max_load_per_cpu: 2.5
+  max_kick_age_s: 3600
+  orphan_grace_s: 15
+  milestone_pulse_s: 300
+  quota_cooldown_s: 1800
+  quota_patterns: ["hit your session limit", "rate limit", "quota exceeded"]
+
+# Scheduled automations (all configs live here, never in code).
+automations:
+  - name: "Daily TA Brief Email"
+    schedule: "30 9 * * 1-5"
+    timezone: "Asia/Kolkata"
+    command: "cd ./scripts && bash run_all_daily_ta_audits.sh"
+    purpose: "Send daily technical audit brief via email"
+    status: "active"
 
 # Team collaboration settings (data only; code stays generic).
 team:
   presence_ttl_s: 60
   lock_ttl_s: 900
   env_roll_ttl_s: 600
+  lease_renew_margin_s: 30
+  max_total_active_runs: 4
+  max_active_runs_per_member: 2
+  auto_goal: true
   # Namespaces whose dispatch implies an exclusive singleton environment lease.
-  env_roll_namespaces: [dev-namespace, workspace]
+  env_roll_namespaces: [service-isolation-test-dev, agentic-workspace]
+  # Dev-namespace release train + environment slot scheduler (all data).
+  train:
+    enabled: true
+    window_s: 900
+    tick_s: 60
+    batch_size: 5
+    max_items_per_member_per_window: 5
+    max_batch_units: 8
+    default_slot_capacity: 8
+    verification_checks: [smoke]
+    slots:
+      - {namespace: service-isolation-test-dev, cluster_ref: default, slot_kind: dev, capacity_units: 8}
+      - {namespace: agentic-workspace, cluster_ref: default, slot_kind: dev, capacity_units: 8}
 
 # Registered team members (person_id = member; project_id = team).
 members:

@@ -76,4 +76,44 @@ def test_route_runner_tiering(harness):
     cfg = harness.config
     assert chat.route_runner(cfg, "let's plan the architecture refactor") == "aihub"
     assert chat.route_runner(cfg, "check ci pipeline status") == "bash"
-    assert chat.route_runner(cfg, "fix a small bug in module") == "claude_cli"
+    assert chat.route_runner(cfg, "fix a small bug in module") == "opencode"
+
+
+def test_chat_persists_under_me_actor_and_reload_lists_history(harness, monkeypatch):
+    monkeypatch.delenv("DIRECTOR_DEFAULT_USER", raising=False)
+    s, me = harness.route("GET", "/api/me", None, headers={})
+    assert s == 200
+    actor = me["person_id"]
+    s, chat = harness.route("POST", "/api/chat", {
+        "content": "Status of dev verification?", "actor": actor,
+        "mode": "dry_run"})
+    assert s == 200
+    tid = chat["thread_id"]
+    # Simulated page reload: list threads for ME.person_id and fetch messages.
+    s, tl = harness.route("GET", f"/api/threads?actor={actor}", None)
+    assert s == 200
+    match = [t for t in tl["threads"] if t["id"] == tid]
+    assert match and match[0]["person_id"] == actor
+    s, msgs = harness.route(
+        "GET", f"/api/threads/{tid}/messages?actor={actor}", None)
+    assert s == 200
+    assert [m["role"] for m in msgs["messages"]] == ["user", "assistant"]
+    assert msgs["messages"][0]["content"] == "Status of dev verification?"
+
+
+def test_chat_without_actor_tags_me_identity(harness):
+    headers = {"Cf-Access-Authenticated-User-Email": "vishnu@example.com"}
+    s, me = harness.route("GET", "/api/me", None, headers=headers)
+    assert s == 200 and me["person_id"] == "vishnu@example.com"
+    s, chat = harness.route("POST", "/api/chat", {
+        "content": "hello", "mode": "dry_run"}, headers=headers)
+    assert s == 200
+    tid = chat["thread_id"]
+    s, tl = harness.route(
+        "GET", "/api/threads?actor=vishnu@example.com", None)
+    assert s == 200
+    assert any(t["id"] == tid and t["person_id"] == "vishnu@example.com"
+               for t in tl["threads"])
+    s, msgs = harness.route(
+        "GET", f"/api/threads/{tid}/messages?actor=vishnu@example.com", None)
+    assert s == 200 and len(msgs["messages"]) == 2

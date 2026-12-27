@@ -66,7 +66,7 @@ def test_opencode_cli_dry_run_handoff(cfg):
     assert isinstance(h, Handoff)
     assert h.status == "awaiting_ack"
     assert "dry-run" in h.summary
-    assert h.model == "vendor/vendor/coder"
+    assert h.model == "opencode/coder"
     assert len(h.summary.splitlines()) <= MAX_HANDOFF_LINES
 
 

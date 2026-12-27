@@ -3,10 +3,13 @@
 100% generic and stdlib-only. A markdown pack on disk (default ``team-context/``)
 is delta-indexed by content hash into a single SQLite FTS5 virtual table,
 ``context_chunks``. Retrieval filters by metadata (track / kind), ranks with
-BM25, and enforces a hard token budget capped at 40k so retrieved context can
-never blow the assembled prompt ceiling.
+BM25, and enforces a hard token budget capped at 25k so retrieved context can
+never blow the assembled Goldilocks prompt ceiling.
 
-All domain content lives in the pack files and their manifest, never in code.
+Post-task handoff lessons/decisions/pitfalls are written back into the same
+FTS5 table under ``memory/tasks/<task_id>.md`` so memory compounds for the
+whole team. All domain content lives in the pack files and their manifest,
+never in code.
 """
 from __future__ import annotations
 
@@ -20,7 +23,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
-MAX_CONTEXT_TOKENS = 40_000
+MAX_CONTEXT_TOKENS = 25_000
+MEMORY_PATH_PREFIX = "memory/"
 DEFAULT_TOP_K = 4
 DEFAULT_CHUNK_CHARS = 1400
 
@@ -39,6 +43,9 @@ KIND_ALIASES = {
     "architecture": "architecture", "architectures": "architecture",
     "runbook": "runbook", "runbooks": "runbook",
     "lesson": "lesson", "lessons": "lesson",
+    "pitfall": "pitfall", "pitfalls": "pitfall",
+    "decision": "decision", "decisions": "decision",
+    "handoff": "lesson",
     "track": "track", "tracks": "track",
     "user_rule": "user_rule", "user_rules": "user_rule",
 }
@@ -243,7 +250,9 @@ def sync(conn: sqlite3.Connection, root: str | Path | None = None) -> dict:
 
     manifest = _load_manifest(root)
     docs = discover_docs(root, manifest)
-    cur = conn.execute("SELECT path, hash FROM context_chunks GROUP BY path, hash")
+    cur = conn.execute(
+        "SELECT path, hash FROM context_chunks WHERE path NOT LIKE 'memory/%' "
+        "GROUP BY path, hash")
     existing = {r[0]: r[1] for r in cur.fetchall()}
     current_paths = set()
 
@@ -290,6 +299,121 @@ def sync(conn: sqlite3.Connection, root: str | Path | None = None) -> dict:
     return stats
 
 
+# ---- auto-compounding memory write-back (post-task) -----------------------
+
+_DECISION_MARKER = re.compile(
+    r"(?i)\b(decision|decided|chose|chosen|rationale|trade-?off)\b")
+_PITFALL_MARKER = re.compile(
+    r"(?i)\b(pitfall|blocker|blocked|failed|error|avoid|do not repeat|"
+    r"risk|caveat|gotcha)\b")
+
+
+def write_back(conn: sqlite3.Connection, *,
+               path: str,
+               kind: str = "lesson",
+               title: str = "",
+               body: str = "",
+               track_id: str = "",
+               scope: str | None = None,
+               tier: str = "durable",
+               redact=None) -> dict:
+    """Insert/replace structured memory chunks into the FTS5 table.
+
+    Rows live under ``memory/`` so markdown pack syncs never delete them.
+    Idempotent per ``path``: existing rows for the path are replaced.
+    """
+    ensure_schema(conn)
+    text = body or ""
+    if redact:
+        text = redact(text)
+    sha = hashlib.sha256((kind + "\n" + text).encode("utf-8")).hexdigest()
+    stamp = _now_iso()
+    conn.execute("DELETE FROM context_chunks WHERE path = ?", (path,))
+    pieces = chunk_markdown(text) if text.strip() else [(title or path, text)]
+    count = 0
+    for i, (ctitle, cbody) in enumerate(pieces):
+        if not (cbody or "").strip():
+            continue
+        conn.execute(
+            "INSERT INTO context_chunks(chunk_id, path, kind, track_id, scope,"
+            " tier, title, body, hash, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (f"{path}#{i}", path, _normalize_kind(kind) or kind,
+             track_id or "", scope or (f"track:{track_id}" if track_id else "global"),
+             tier, ctitle or title or path, cbody, sha, stamp))
+        count += 1
+    conn.commit()
+    return {"ok": True, "path": path, "chunks": count, "hash": sha,
+            "kind": kind}
+
+
+def record_task_memory(conn: sqlite3.Connection, *, task_id: str,
+                       run_id: str | None = None, track_id: str = "",
+                       person_id: str | None = None,
+                       project_id: str | None = None,
+                       title: str = "", summary: str = "",
+                       whats_done: str = "", whats_next: str = "",
+                       status: str = "", runner: str = "",
+                       redact=None) -> dict:
+    """Deterministic post-task handoff write-back into context_chunks (FTS5).
+
+    Produces structured sections: handoff summary (lesson), pitfalls/blockers,
+    and an explicit decision chunk when a choice/decision marker is present.
+    """
+    stamp = _now_iso()
+    status_l = str(status or "").lower()
+    kind = "pitfall" if status_l in ("blocked", "failed", "error") else "lesson"
+    body_lines = [
+        f"# {title or task_id}",
+        "",
+        f"Task: {task_id} (status={status or 'unknown'}"
+        + (f", runner={runner}" if runner else "")
+        + (f", track={track_id}" if track_id else "") + ")",
+        "",
+        "## Summary",
+        (summary or "(no summary)").strip(),
+        "",
+        "## What Was Done",
+        (whats_done or "(not recorded)").strip(),
+        "",
+        "## What Next / Pitfalls",
+        (whats_next or "(not recorded)").strip(),
+    ]
+    if status_l in ("blocked", "failed", "error"):
+        body_lines.append("")
+        body_lines.append("## Blocker")
+        body_lines.append(f"Run ended with status={status_l}; see pitfalls above.")
+    body = "\n".join(body_lines)
+    res = write_back(
+        conn, path=f"{MEMORY_PATH_PREFIX}tasks/{task_id}.md", kind=kind,
+        title=title or task_id, body=body, track_id=track_id or "",
+        tier="evidence", redact=redact)
+    # Structured pitfall chunk for next-step/blocker retrieval.
+    next_blob = " ".join(str(x or "") for x in (whats_next, summary))
+    if status_l in ("blocked", "failed", "error") or _PITFALL_MARKER.search(next_blob):
+        pbody = (
+            f"# Pitfalls — {title or task_id}\n\n"
+            f"status={status or 'unknown'}\n"
+            f"next: {(whats_next or '').strip()}\n\n"
+            f"evidence: {(summary or '').strip()[:1200]}"
+        )
+        write_back(conn, path=f"{MEMORY_PATH_PREFIX}pitfalls/{task_id}.md",
+                   kind="pitfall", title=title or task_id, body=pbody,
+                   track_id=track_id or "", tier="evidence", redact=redact)
+    # Explicit decision chunk when the handoff records a choice/rationale.
+    decision_blob = "\n".join(x for x in (summary, whats_done, whats_next) if x)
+    if _DECISION_MARKER.search(decision_blob):
+        dbody = (
+            f"# Decision — {title or task_id}\n\n"
+            f"{(summary or whats_done or whats_next).strip()[:1600]}"
+        )
+        write_back(conn, path=f"{MEMORY_PATH_PREFIX}decisions/{task_id}.md",
+                   kind="decision", title=title or task_id, body=dbody,
+                   track_id=track_id or "", redact=redact)
+    # Touch manifest-free metadata in return only; DB rows are durable.
+    return {"ok": True, "task_id": task_id, "run_id": run_id,
+            "path": res.get("path"), "kind": kind, "written_at": stamp}
+
+
 # ---- retrieval: FTS5 BM25 + metadata filter + token budget ----------------
 
 def _fts_query(query: str) -> str:
@@ -315,7 +439,7 @@ def _normalize_kind(kind: str | None) -> str | None:
 def retrieve(conn: sqlite3.Connection, query: str, *, track_id: str | None = None,
              kind: str | None = None, top_k: int = DEFAULT_TOP_K,
              token_budget: int | None = None) -> dict:
-    """Search indexed chunks. Result token count is strictly <= budget <= 40k.
+    """Search indexed chunks. Result token count is strictly <= budget <= 25k.
 
     A ``track_id`` filter matches that track's overlay plus global docs
     (track_id empty or 'global'); it never returns another track's overlay.

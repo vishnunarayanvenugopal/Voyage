@@ -49,7 +49,7 @@ class PolicyGate:
         return Decision(True)
 
     def check_context(self, tokens: int) -> Decision:
-        cap = self.p.get("context_ceiling_tokens", 40000)
+        cap = self.p.get("context_ceiling_tokens", 25000)
         if tokens > cap:
             return Decision(False, f"context ceiling exceeded ({tokens} > {cap})")
         return Decision(True)

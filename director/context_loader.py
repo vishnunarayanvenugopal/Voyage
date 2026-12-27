@@ -316,7 +316,8 @@ def captain_chat_context(harness, board, recent_turns=None, *,
     come from the board/DB, never from code.
     """
     pol = harness.config.get("policy", {})
-    ceiling = ceiling or pol.get("context_ceiling_tokens", DEFAULT_CEILING)
+    ceiling = min(int(ceiling or pol.get("context_ceiling_tokens", DEFAULT_CEILING)),
+                  HARD_MAX_TOKENS)
     runners = harness.config.get("runners", [])
 
     runner_lines = [f"- {r['id']} ({r.get('label', r['id'])}, {r.get('type')})"

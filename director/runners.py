@@ -12,9 +12,46 @@ import json
 import os
 import re
 import shlex
+import signal
 import time
 from dataclasses import dataclass
 from typing import Protocol
+
+_REAL_CREATE_SUBPROCESS_EXEC = asyncio.create_subprocess_exec
+
+
+def _hermetic_live_blocked() -> bool:
+    """Block real OS LLM/CLI worker spawns under pytest / CAPTAIN_DISABLE_LIVE unless mocked.
+
+    Prevents unit tests (and nested worker pytest runs) from ever spawning real
+    coding-agent CLI processes or fork-bombing `/tmp/wt-shadow-run-*`.
+    """
+    if asyncio.create_subprocess_exec is not _REAL_CREATE_SUBPROCESS_EXEC:
+        return False
+    return bool(
+        os.environ.get("CAPTAIN_DISABLE_LIVE")
+        or os.environ.get("PYTEST_CURRENT_TEST")
+    )
+
+
+async def _spawn_isolated(*argv, **kwargs):
+    """Spawn subprocess in its own session/process-group when using real OS exec."""
+    if asyncio.create_subprocess_exec is _REAL_CREATE_SUBPROCESS_EXEC:
+        kwargs.setdefault("start_new_session", True)
+    return await asyncio.create_subprocess_exec(*argv, **kwargs)
+
+
+def _reap_process_tree(proc) -> None:
+    """Ensure any detached child daemons in the worker PGID die on exit."""
+    pid = getattr(proc, "pid", None)
+    if not isinstance(pid, int) or pid <= 1:
+        return
+    try:
+        pgid = os.getpgid(pid)
+        if pgid == pid:
+            os.killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
 
 MAX_HANDOFF_LINES = 30
 
@@ -297,7 +334,10 @@ async def _stream_process(proc, sink, run_id, initial_phase="starting"):
                     proc.kill()
                 except ProcessLookupError:
                     pass
+        _reap_process_tree(proc)
         raise
+    finally:
+        _reap_process_tree(proc)
     return proc.returncode, "\n".join(log_lines[-200:])
 
 
@@ -403,6 +443,13 @@ class LLMRunner(Runner):
         run_id = sink.on_start(runner_id=self.id, model=model, track_id=track,
                                sub_track_id=sub_track or "",
                                task_title=intent[:80])
+        if _hermetic_live_blocked():
+            msg = f"[{self.label}] hermetic test mode (no real subprocess spawned)"
+            sink.on_line(run_id, "stdout", msg)
+            sink.on_finish(run_id, 0, pr_url="", outcome="done")
+            return self._live_handoff(
+                model=model, exit_code=0, log_tail=msg,
+                whats_done=f"Simulated {self.label} for: {intent[:80]}")
         prompt = _worker_prompt(intent, track, sub_track, branch, namespace)
         bin_ = self.spec.get("bin") or "claude"
         flags = list(self.spec.get("cli_flags") or ["-p"])
@@ -419,7 +466,7 @@ class LLMRunner(Runner):
         cwd = self.spec.get("cwd", "/tmp")
         t0 = time.monotonic()
         try:
-            proc = await asyncio.create_subprocess_exec(
+            proc = await _spawn_isolated(
                 *argv, env=env, cwd=cwd,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
                 limit=10 * 1024 * 1024)
@@ -496,6 +543,13 @@ class CLIRunner(Runner):
         run_id = sink.on_start(runner_id=self.id, model=model, track_id=track,
                                sub_track_id=sub_track or "",
                                task_title=intent[:80])
+        if _hermetic_live_blocked():
+            msg = f"[{self.label}] hermetic test mode (no real subprocess spawned)"
+            sink.on_line(run_id, "stdout", msg)
+            sink.on_finish(run_id, 0, pr_url="", outcome="done")
+            return self._live_handoff(
+                model=model, exit_code=0, log_tail=msg,
+                whats_done=f"Simulated {self.label} for: {intent[:80]}")
         prompt = _worker_prompt(intent, track, sub_track, branch, namespace)
         flags = [a.format(model=model) for a in self.spec.get("run_flags", [])]
         argv = [self.spec["bin"], *flags, prompt]
@@ -503,7 +557,7 @@ class CLIRunner(Runner):
         cwd = self.spec.get("cwd", "/tmp")
         t0 = time.monotonic()
         try:
-            proc = await asyncio.create_subprocess_exec(
+            proc = await _spawn_isolated(
                 *argv, env=env, cwd=cwd,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
                 limit=10 * 1024 * 1024)
@@ -643,7 +697,7 @@ class BashRunner(Runner):
         argv = ([shim, *parts[1:]] if shim else parts)
         t0 = time.monotonic()
         try:
-            proc = await asyncio.create_subprocess_exec(
+            proc = await _spawn_isolated(
                 *argv, env=env,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
                 limit=10 * 1024 * 1024)
