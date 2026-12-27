@@ -100,6 +100,34 @@ def _validate_tightening(base_policy: dict, over_policy: dict, layer: str) -> No
                 f"{layer} may not widen allowed_branches beyond L0: {sorted(extra)}")
 
 
+def discover_projects(projects_dir: str | Path | None = None) -> list[dict]:
+    """Discover L1 project definitions from config/projects/*.yaml (generic)."""
+    d = Path(projects_dir) if projects_dir else PROJECTS_DIR
+    out: list[dict] = []
+    if not d.exists():
+        return out
+    paths = sorted(set(d.glob("*.yaml")) | set(d.glob("*.yml")))
+    for p in paths:
+        try:
+            data = _load_yaml(p)
+        except Exception:
+            continue
+        proj = data.get("project") or {}
+        pid = str(proj.get("id") or p.stem).strip()
+        if not pid:
+            continue
+        out.append({
+            "id": pid,
+            "name": str(proj.get("name") or pid),
+            "description": str(proj.get("description") or ""),
+            "owner": proj.get("owner"),
+            "repo": proj.get("repo"),
+            "env": proj.get("env"),
+            "source": f"config/projects/{p.name}",
+        })
+    return out
+
+
 def _load_person_prefs(person_id: str, home: str | Path | None) -> dict:
     pref = person_dir(person_id, home) / "prefs.yaml"
     return _load_yaml(pref) if pref.exists() else {}

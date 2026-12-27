@@ -402,7 +402,10 @@ def chat_system(board, open_decisions=None) -> str:
         "Chat naturally and helpfully. When the user describes work, map it to "
         "one of these Work Tracks and say which one you'd dispatch to: "
         f"{names}. If the request fits no track, ask which track it belongs to. "
-        "Never ask the user to manually name a track for a simple greeting."
+        "Never ask the user to manually name a track for a simple greeting. "
+        "Keep status replies crisp and human: a short lead-in plus compact "
+        "bullets/table. Never dump raw logs or system noise, and never show "
+        "local filesystem paths — use just the file name."
     )
     if open_decisions:
         lines = "; ".join(
@@ -412,12 +415,92 @@ def chat_system(board, open_decisions=None) -> str:
     return base
 
 
+def is_status_query(content: str) -> bool:
+    """True when the user is asking for an overall 'what's going on' pulse."""
+    t = re.sub(r"\s+", " ", (content or "").lower()).strip()
+    if not t:
+        return False
+    if re.search(
+            r"\b(?:what\s+all|what's|whats|what\s+is|anything|everything)\b"
+            r".*\b(?:work|going\s+on|happening|running|in\s+progress|status|"
+            r"update|on\s+the\s+go)\b", t):
+        return True
+    return bool(re.search(
+        r"\b(?:work\s+status|status\s+update|status\s+pulse|work\s+pulse|"
+        r"board\s+status|work\s+update|what\s+all\s+is\s+going\s+on)\b", t))
+
+
+def status_summary_reply(board) -> str:
+    """Compact, human status pulse built purely from the live board rows."""
+    if not board:
+        return ("Nothing is on the board yet — add a work track and I'll "
+                "start tracking it for you.")
+    active = [t for t in board if t.get("status") == "active"]
+    blocked = [t for t in board if t.get("status") == "blocked"]
+    done = [t for t in board if t.get("status") == "done"]
+    idle = [t for t in board
+            if t.get("status") not in ("active", "blocked", "done")]
+    working_now = [
+        w for t in board for w in (t.get("working_on") or [])
+        if (w.get("status") or "") in ("running", "pending")]
+    bits = []
+    if active:
+        bits.append(f"{len(active)} active")
+    if blocked:
+        bits.append(f"{len(blocked)} blocked")
+    if idle:
+        bits.append(f"{len(idle)} waiting on you")
+    if done:
+        bits.append(f"{len(done)} done")
+    state = ", ".join(bits) or "all quiet"
+    if working_now:
+        lead = (f"Here's the live picture — {len(working_now)} worker(s) "
+                f"running across {len(board)} track(s): {state}.")
+    else:
+        lead = (f"Here's the live picture — nothing running right now across "
+                f"{len(board)} track(s): {state}.")
+    lines = [lead, ""]
+    if active:
+        lines.append("**▶ Running now**")
+        for t in active:
+            titles: list[str] = []
+            for w in (t.get("working_on") or [])[:2]:
+                title = _clean_cell_text(w.get("title"), default="")
+                if title and title not in titles:
+                    titles.append(title)
+            detail = f" — {titles[0]}" if titles else ""
+            lines.append(f"- **{t['name']}**{detail}")
+        lines.append("")
+    if blocked:
+        lines.append("**🔴 Blocked**")
+        for t in blocked:
+            n_blocked = len([
+                w for w in (t.get("working_on") or [])
+                if (w.get("status") or "") == "blocked"])
+            detail = (f" — {n_blocked} blocked task"
+                      f"{'s' if n_blocked != 1 else ''}" if n_blocked else "")
+            lines.append(f"- **{t['name']}**{detail}")
+        lines.append("")
+    if idle:
+        lines.append("**🟡 Waiting on you**")
+        lines.append("- " + " · ".join(f"**{t['name']}**" for t in idle))
+        lines.append("")
+    if done:
+        lines.append("**🟢 Done**")
+        lines.append("- " + " · ".join(f"**{t['name']}**" for t in done))
+        lines.append("")
+    return "\n".join(lines).strip()
+
+
 def fallback_reply(board, content, inferred) -> str:
     """Warm, grounded offline reply — natural, never a robotic 'name a track'."""
     active = sum(t["num_agents"] for t in board)
     blocked = [t["name"] for t in board if t["status"] == "blocked"]
     tail = (f"\n\n⚠ Gate-blocked tracks that need your approval: {', '.join(blocked)}."
             if blocked else "")
+
+    if is_status_query(content):
+        return status_summary_reply(board)
 
     if is_smalltalk(content):
         lead = "Hey — good to see you."
@@ -464,6 +547,164 @@ _TASK_STATUS_CELL = {
     "completed": "DONE",
 }
 
+# Matches raw absolute filesystem paths (and file:// URLs / ~ paths) that must
+# never appear in chat text. Windows-style hosts are not in scope here.
+_PATH_RE = re.compile(
+    r"(?<![\w:])"
+    r"(?:file://)?"
+    r"(?:/(?:Users|home|private|tmp|var|opt|root|mnt|srv|media|workspace|usr|etc)"
+    r"(?:/[^\s|,;\"'<>`*)\]]*)?"
+    r"|~/[^\s|,;\"'<>`*)\]]*)",
+    re.IGNORECASE,
+)
+
+_HEX_ID_RE = re.compile(r"^[0-9a-fA-F-]{16,}$")
+_TRUNC_SEGMENTS = {"...", "…"}
+
+
+def _short_path_label(raw: str) -> str:
+    """Turn a raw host path into a short, human-safe label (never a username)."""
+    s = re.sub(r"^file://", "", (raw or "").strip(), flags=re.IGNORECASE)
+    s = s.rstrip("/").rstrip(".,;:!?)]}>\"'`*")
+    segs = [p for p in s.split("/") if p and p not in (".", "..")]
+    if not segs:
+        return "local file"
+    root = segs[0].lower()
+    if root in ("users", "home"):
+        # Drop root + username: /Users/<name> alone is just "~".
+        if len(segs) <= 2:
+            return "~"
+        segs = segs[2:]
+    else:
+        segs = segs[1:]
+    segs = [p for p in segs if p not in _TRUNC_SEGMENTS and p.strip(".")]
+    if not segs:
+        return "local file"
+    base = segs[-1].strip(".,;:!?)]}>\"'`*")
+    if not base or base in ("~", ".", ".."):
+        return "local file"
+    # Long opaque hashes add no meaning in chat — surface a human folder name.
+    if len(base) > 36 or _HEX_ID_RE.fullmatch(base):
+        for seg in reversed(segs[:-1]):
+            if (len(seg) <= 32 and seg not in _TRUNC_SEGMENTS
+                    and not _HEX_ID_RE.fullmatch(seg)
+                    and seg.lower() not in ("brain", ".gemini", "antigravity",
+                                            "work", "scratch")):
+                return seg
+        return "local file"
+    return base
+
+
+def _scrub_paths(text: str) -> str:
+    """Replace raw filesystem paths with a clean short basename/label."""
+    return _PATH_RE.sub(lambda m: _short_path_label(m.group(0)), text or "")
+
+
+def _clean_cell_text(value, default: str = "—", max_len: int | None = 180) -> str:
+    """Humanize one table/status cell: scrub paths, strip raw system noise."""
+    s = "" if value is None else str(value)
+    s = s.replace("\r\n", "\n").replace("\r", "\n")
+    s = _scrub_paths(s)
+    if not s.strip():
+        return default
+    # Rule/prompt dumps are never useful as a task title inside chat.
+    if re.search(r"(?i)CRITICAL HARD SECURITY RULE|NEVER VIOLATE", s):
+        return "Security rules context"
+    had_kick = bool(re.search(r"(?i)monitor[\s-]?kick", s))
+    # Strip a monitor-kick prefix but keep any meaningful title text after it.
+    s = re.sub(r"(?i)^\s*\[?MONITOR-KICK\s*#?\d*\]?\s*", "", s)
+    s = re.sub(r"(?i)^\s*Monitor kick\s*\[[^\]]*\]:?\s*", "", s)
+    # Drop remaining monitor-kick echo segments; they are raw system chatter.
+    chunks = re.split(r"\s*;\s*", s)
+    kept: list[str] = []
+    seen_low: set[str] = set()
+    for chunk in chunks:
+        low = chunk.lower()
+        if "monitor kick" in low or "monitor-kick" in low:
+            continue
+        chunk = chunk.strip()
+        if chunk and low not in seen_low:
+            kept.append(chunk)
+            seen_low.add(low)
+    s = "; ".join(kept)
+    if not s:
+        if had_kick and default == "—":
+            return "Monitor health check"
+        return default
+    s = re.sub(r"(?i)^Ran\s+[^:\n]{1,60}?\s+live for:\s*", "Ran worker: ", s)
+    s = re.sub(r"(?i)\bhandoff status=blocked;?\s*", "", s)
+    s = re.sub(r"(?i)\bblocked non-gate task:\s*", "Blocked: ", s)
+    s = re.sub(r"(?i)\bstall=([A-Z0-9_]+);?\s*", r"stall \1; ", s)
+    # Strip generic runner label prefixes like "[<label> CLI]" / "[Bash watcher]".
+    s = re.sub(r"(?i)\[[^\]\n]{1,40}\s+CLI\]\s*", "", s)
+    s = re.sub(r"(?i)\[Bash watcher\]\s*", "", s)
+    s = re.sub(r"(?i)No live backend call made \(unconfigured\)\.?",
+               "Not executed (no live backend configured)", s)
+    s = re.sub(r"(?i)⚠?\s*FAKE_SUCCESS_OR_STUB\s*:?\s*",
+               "Stub backend — ", s)
+    s = re.sub(r"(?i)^Run was killed\.?$", "Run killed", s.strip())
+    # Never paste raw worker logs / build output into a summary cell.
+    dump_rx = re.compile(
+        r"(?i)(?:exit=\d+\s+model=|model=[a-z0-9_.-]+\s+#\s*Handoff|"
+        r"#\s*Handoff\s*[—:-]|\[api\]\s+(?:running|queued)\s+done=|"
+        r"=== STEP \d|\bstdout:|\bstderr:)")
+    if dump_rx.search(s):
+        head = dump_rx.split(s, maxsplit=1)[0].strip(" -—;:,")
+        s = (head if 12 <= len(head) <= 140
+             else "Worker log captured — open task logs for details")
+    s = s.replace("|", "/")
+    s = re.sub(r"\s+", " ", s).strip(" ;,")
+    if max_len and len(s) > max_len:
+        s = s[: max_len - 1].rstrip()
+        cut = s.rfind(" ")
+        if cut > max_len * 0.6:
+            s = s[:cut]
+        s = s.rstrip(" ,;:") + "…"
+    return s or default
+
+
+def sanitize_chat_text(text: str) -> str:
+    """Final readability pass applied to every assistant chat bubble.
+
+    Replaces raw filesystem paths with short labels, normalises markdown table
+    cells (trimming stray padding/newlines), trims each line, collapses 3+
+    consecutive blank lines to a single blank line, and trims the outer text.
+    """
+    s = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    if not s.strip():
+        return ""
+    s = _scrub_paths(s)
+    lines = [ln.rstrip() for ln in s.split("\n")]
+    out: list[str] = []
+    in_fence = False
+    for ln in lines:
+        stripped = ln.strip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            out.append(stripped)
+            continue
+        if not in_fence and stripped.startswith("|") and stripped.count("|") >= 2:
+            cells = stripped.split("|")
+            if cells and cells[0].strip() == "":
+                cells = cells[1:]
+            if cells and cells[-1].strip() == "":
+                cells = cells[:-1]
+            norm = []
+            for c in cells:
+                c = re.sub(r"[ \t]{2,}", " ", c.strip())
+                if "<br" in c.lower():
+                    parts = re.split(r"(?i)<br\s*/?>", c)
+                    c = "<br>".join(p.strip() for p in parts)
+                norm.append(c.strip())
+            ln = "| " + " | ".join(norm) + " |"
+        out.append(ln)
+    s = "\n".join(out)
+    s = re.sub(r"\n{3,}", "\n\n", s)
+    s = re.sub(r"<summary>\s*(.*?)\s*</summary>",
+               lambda m: f"<summary>{m.group(1).strip()}</summary>", s,
+               flags=re.DOTALL)
+    return s.strip()
+
 _TASK_STATUS_ORDER = (
     "CASE status WHEN 'running' THEN 0 WHEN 'pending' THEN 1 "
     "WHEN 'blocked' THEN 2 WHEN 'awaiting_ack' THEN 3 WHEN 'done' THEN 4 "
@@ -472,21 +713,20 @@ _TASK_STATUS_ORDER = (
 
 
 def _cell(value, default: str = "—") -> str:
-    """Make any value safe for a markdown table cell."""
-    s = "" if value is None else str(value)
-    s = s.replace("|", "/").replace("\r", " ").replace("\n", " ").strip()
-    if len(s) > 180:
-        s = s[:177].rstrip() + "…"
-    return s or default
+    """Make any value safe for a markdown table cell (paths scrubbed)."""
+    return _clean_cell_text(value, default=default, max_len=180)
 
 
 def _link_md(label: str, link) -> str:
-    """Render a clickable markdown link for http(s)/file links, else plain."""
+    """Render a clickable markdown link for http(s); other links stay plain."""
     s = "" if link is None else str(link).strip()
     if not s:
         return "—"
-    if s.startswith(("http://", "https://", "file://")):
+    if s.startswith(("http://", "https://")):
         return f"[{label}]({s.replace(' ', '%20')})"
+    if s.startswith("file://"):
+        # Never leak a local file:// path into the bubble — show the basename.
+        return _cell(_scrub_paths(s))
     return _cell(s)
 
 
@@ -559,14 +799,23 @@ def build_reply_format(conn, board=None) -> str:
             f"`{x['id']}`" for x in working) + ")") if working else "0"
         active_titles = [x.get("title") for x in working] or \
                         [x.get("title") for x in worked[:3]]
-        work_cell = "<br>".join(
-            _cell(x) for x in active_titles if x) or "—"
+        work_parts: list[str] = []
+        for x in active_titles:
+            if not x:
+                continue
+            clean = _cell(x)
+            if clean not in work_parts and clean != "—":
+                work_parts.append(clean)
+        work_cell = "<br>".join(work_parts[:4]) or "—"
         next_vals: list[str] = []
         for x in tasks:
             n = (x.get("whats_next") or "").strip()
-            if n and n not in next_vals:
-                next_vals.append(n)
-        next_cell = "<br>".join(_cell(n) for n in next_vals[:3]) or "—"
+            if not n:
+                continue
+            clean = _cell(n)
+            if clean != "—" and clean not in next_vals:
+                next_vals.append(clean)
+        next_cell = "<br>".join(next_vals[:3]) or "—"
 
         track_rows.append([
             f"**{idx}. {_cell(t.get('name'))}**", sub_cell, status_cell,
@@ -657,7 +906,10 @@ def build_reply_format(conn, board=None) -> str:
           _cell(t.get("status"))] for t in todos]))
     lines.append("")
     lines.append("</details>")
-    return "\n".join(lines).strip()
+    result = "\n".join(lines).strip()
+    # Final human-readability pass: paths scrubbed, cell padding trimmed,
+    # 3+ blank lines collapsed to a single blank line.
+    return sanitize_chat_text(result)
 
 
 def _reply_format_footer(harness, board=None) -> str:
@@ -734,9 +986,14 @@ def reply(harness, board, content, recent_turns=None,
         text = fallback_reply(board, content, inferred)
         action = None
 
+    # Final readability pass on prose + footer: scrub host paths, collapse
+    # excess blank lines, trim text and table cells. Existing tests expect the
+    # body to end with build_reply_format()'s exact (already-sanitized) footer.
+    text = sanitize_chat_text(text)
+
     footer = _reply_format_footer(harness, board)
     if footer:
-        text = f"{text}\n\n---\n\n{footer}"
+        text = sanitize_chat_text(f"{text}\n\n---\n\n{footer}")
     return text, inferred, action
 
 

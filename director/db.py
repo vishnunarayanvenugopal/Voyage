@@ -867,10 +867,35 @@ def list_tasks(conn, scope=None) -> list[dict]:
 
 
 def handoff_feed(conn, limit=50, scope=None) -> list[dict]:
-    sc, sp = _scope_sql(scope)
-    return [dict(r) for r in conn.execute(
-        "SELECT * FROM handoffs WHERE 1=1" + sc + " ORDER BY created_at DESC LIMIT ?",
-        [*sp, limit]).fetchall()]
+    """Handoff feed enriched with task details; scoped by person/project.
+
+    Project filtering also matches the linked task's project so older rows
+    recorded without a handoff-level project_id stay in the right scope.
+    """
+    clauses, params = [], []
+    if scope:
+        person_id, project_id = scope
+        if person_id is not None:
+            clauses.append("h.person_id IS ?")
+            params.append(person_id)
+        if project_id:
+            clauses.append(
+                "(h.project_id IS ? OR ((h.project_id IS NULL OR h.project_id='') "
+                "AND t.project_id IS ?))")
+            params.extend([project_id, project_id])
+    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    sql = (
+        "SELECT h.*, t.title AS task_title, t.intent AS task_intent, "
+        "t.whats_done AS whats_done, t.whats_next AS whats_next, "
+        "t.track_id AS track_id, t.project_id AS task_project_id, "
+        "t.created_at AS task_created_at, t.updated_at AS task_updated_at, "
+        "t.status AS task_status, "
+        "(SELECT ar.model FROM agent_runs ar WHERE ar.task_id = h.task_id "
+        " AND ar.model IS NOT NULL AND ar.model != '' "
+        " ORDER BY COALESCE(ar.started_at,'') DESC, ar.rowid DESC LIMIT 1) AS model "
+        "FROM handoffs h LEFT JOIN tasks t ON t.id = h.task_id"
+        + where + " ORDER BY h.created_at DESC LIMIT ?")
+    return [dict(r) for r in conn.execute(sql, [*params, limit]).fetchall()]
 
 
 def list_acks(conn) -> list[dict]:
@@ -883,26 +908,33 @@ def list_todos(conn) -> list[dict]:
         "SELECT * FROM todos ORDER BY created_at").fetchall()]
 
 
-def cost_rollup(conn) -> dict:
+def cost_rollup(conn, project_id: str | None = None) -> dict:
+    where = " WHERE cl.project_id IS ?" if project_id else ""
+    params = [project_id] if project_id else []
+    w_noalias = " WHERE project_id IS ?" if project_id else ""
     by_runner = {r["runner"]: dict(r) for r in conn.execute(
-        "SELECT runner, SUM(cost_usd) cost, COUNT(*) n FROM cost_ledger "
-        "GROUP BY runner").fetchall()}
+        "SELECT runner, SUM(cost_usd) cost, COUNT(*) n FROM cost_ledger"
+        + w_noalias + " GROUP BY runner", params).fetchall()}
     by_category = {r["category"]: dict(r) for r in conn.execute(
-        "SELECT category, SUM(cost_usd) cost, COUNT(*) n FROM cost_ledger "
-        "GROUP BY category").fetchall()}
+        "SELECT category, SUM(cost_usd) cost, COUNT(*) n FROM cost_ledger"
+        + w_noalias + " GROUP BY category", params).fetchall()}
     by_track = [dict(r) for r in conn.execute(
         "SELECT COALESCE(tr.name,'— untracked —') track, "
         "SUM(cl.cost_usd) cost, COUNT(*) n FROM cost_ledger cl "
         "LEFT JOIN tasks ta ON cl.task_id = ta.id "
-        "LEFT JOIN tracks tr ON ta.track_id = tr.id "
-        "GROUP BY track ORDER BY cost DESC, n DESC").fetchall()]
+        "LEFT JOIN tracks tr ON ta.track_id = tr.id"
+        + where +
+        " GROUP BY track ORDER BY cost DESC, n DESC", params).fetchall()]
     by_member = [dict(r) for r in conn.execute(
         "SELECT COALESCE(cl.person_id,'') person_id, "
         "COALESCE(m.display_name, cl.person_id, 'unattributed') member, "
         "SUM(cl.cost_usd) cost, COUNT(*) n FROM cost_ledger cl "
-        "LEFT JOIN members m ON m.person_id = cl.person_id "
-        "GROUP BY cl.person_id ORDER BY cost DESC, n DESC").fetchall()]
-    total = conn.execute("SELECT COALESCE(SUM(cost_usd),0) t FROM cost_ledger").fetchone()["t"]
+        "LEFT JOIN members m ON m.person_id = cl.person_id"
+        + where +
+        " GROUP BY cl.person_id ORDER BY cost DESC, n DESC", params).fetchall()]
+    total = conn.execute(
+        "SELECT COALESCE(SUM(cost_usd),0) t FROM cost_ledger" + w_noalias,
+        params).fetchone()["t"]
     return {"by_runner": by_runner, "by_category": by_category,
             "by_track": by_track, "by_member": by_member, "total_usd": total}
 
@@ -978,7 +1010,17 @@ def add_event(conn, *, run_id, kind, phase="", line="", stream="") -> int:
     return cur.lastrowid
 
 
-def active_runs(conn) -> list[dict]:
+def active_runs(conn, project_id: str | None = None) -> list[dict]:
+    """Active runs, optionally scoped to one project (task project fallback)."""
+    if project_id:
+        return [dict(r) for r in conn.execute(
+            "SELECT r.* FROM agent_runs r "
+            "LEFT JOIN tasks t ON t.id = r.task_id "
+            "WHERE r.finished_at IS NULL "
+            "AND (r.project_id = ? OR ((r.project_id IS NULL OR r.project_id='') "
+            "AND t.project_id = ?)) "
+            "ORDER BY r.started_at DESC",
+            (project_id, project_id)).fetchall()]
     return [dict(r) for r in conn.execute(
         "SELECT * FROM agent_runs WHERE finished_at IS NULL "
         "ORDER BY started_at DESC").fetchall()]

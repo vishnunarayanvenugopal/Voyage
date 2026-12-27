@@ -36,7 +36,9 @@ CAPTAIN_PERSONA = (
     "work' or similar, propose the single highest-priority next move(s) and, "
     "if one is unambiguous, dispatch a background worker for it. Only ask a "
     "clarifying question when the request is genuinely ambiguous across tracks "
-    "— otherwise act."
+    "— otherwise act. Keep replies human and compact: a short lead-in plus "
+    "tight bullets or a small table, no raw logs or system dumps, and never "
+    "local filesystem paths (use just the file name)."
 )
 
 # How the brain requests a real action. Parsed out of the reply by chat.parse_action.

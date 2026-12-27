@@ -96,13 +96,19 @@
   .msg{max-width:78%;display:flex;flex-direction:column;gap:3px}
   .msg.user{align-self:flex-end}
   .msg .who{font-size:10.5px;color:var(--muted);text-transform:uppercase;letter-spacing:.5px}
-  .bubble{background:var(--bubble);border:1px solid var(--border);border-radius:12px;padding:10px 13px}
+  .bubble{background:var(--bubble);border:1px solid var(--border);border-radius:12px;padding:9px 12px;line-height:1.45}
   .msg.user .bubble{background:var(--me)}
-  .bubble h3{margin:.3em 0;font-size:14px}
-  .bubble p{margin:.4em 0}
+  .bubble h2,.bubble h3{margin:.2em 0 .1em;font-size:14px;line-height:1.3}
+  .bubble p{margin:0 0 .2em;line-height:1.45}
+  .bubble p:last-child{margin-bottom:0}
+  .bubble > :first-child{margin-top:0}
+  .bubble > :last-child{margin-bottom:0}
   .bubble code{background:var(--chip);padding:1px 5px;border-radius:5px;
     font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px}
-  .bubble ul{margin:.3em 0;padding-left:20px}
+  .bubble ul,.bubble ol{margin:.1em 0 .2em;padding-left:18px}
+  .bubble li{margin:0}
+  .bubble li p{margin:0}
+  .bubble hr{border:0;border-top:1px solid var(--border);margin:7px 0}
   /* ---- tool / dispatch card ---- */
   .card{border:1px solid var(--border);border-left:3px solid var(--accent);
     border-radius:9px;background:var(--panel);padding:10px 12px;margin-top:4px}
@@ -220,12 +226,15 @@
   .mrow{display:flex;gap:7px;margin-top:8px;justify-content:flex-end}
   .toolbar{display:flex;gap:7px;margin-bottom:10px}
   /* ---- chat accordion <details> ---- */
-  .bubble details{border:1px solid var(--border);border-radius:7px;margin:.4em 0;overflow:hidden}
-  .bubble details summary{cursor:pointer;padding:5px 9px;background:var(--panel2);font-weight:600;font-size:12.5px;list-style:none;user-select:none}
+  .bubble details{border:1px solid var(--border);border-radius:7px;margin:.25em 0;overflow:hidden}
+  .bubble details summary{cursor:pointer;padding:4px 8px;background:var(--panel2);font-weight:600;font-size:12.5px;line-height:1.35;list-style:none;user-select:none}
   .bubble details summary::-webkit-details-marker{display:none}
   .bubble details summary::before{content:'▶ ';font-size:9px;margin-right:3px;transition:transform .15s}
   .bubble details[open] summary::before{content:'▼ '}
-  .bubble details .det-body{padding:7px 10px;font-size:12.5px}
+  .bubble details .det-body{padding:5px 8px;font-size:12.5px}
+  .bubble details .det-body > :first-child{margin-top:0}
+  .bubble details .det-body > :last-child{margin-bottom:0}
+  .bubble details .det-body p{margin:0 0 .2em}
   /* ---- mermaid diagram block ---- */
   .mermaid-block{background:var(--panel);border:1px solid var(--border);border-radius:9px;padding:12px;margin:.5em 0;overflow:auto;text-align:center}
   .mermaid-block svg{max-width:100%;height:auto}
@@ -253,13 +262,13 @@
     border-radius:20px;padding:3px 10px;font-size:12px;cursor:pointer;margin:2px}
   .sel-chip:hover,.sel-chip.picked{background:var(--me);border-color:var(--accent);color:var(--accent)}
   /* markdown table inside bubble */
-  .bubble table{width:100%;border-collapse:collapse;font-size:12.5px;margin:.4em 0}
-  .bubble th,.bubble td{text-align:left;padding:5px 7px;border:1px solid var(--border)}
+  .bubble table{width:100%;border-collapse:collapse;font-size:12.5px;margin:.2em 0}
+  .bubble th,.bubble td{text-align:left;padding:4px 7px;border:1px solid var(--border);line-height:1.4}
   .bubble th{background:var(--panel2);font-weight:600;font-size:11px}
   /* chat table: full-width, smart-wrap, clean headers */
-  .bubble .chat-table{width:100%;border-collapse:collapse;font-size:12.5px;margin:.4em 0;border-radius:8px;overflow:hidden;border:1px solid var(--border)}
-  .bubble .chat-table th{background:var(--panel2);font-size:10.5px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);padding:6px 8px;white-space:nowrap}
-  .bubble .chat-table td{padding:5px 8px;border-bottom:1px solid var(--border);overflow-wrap:anywhere;word-break:break-word;vertical-align:top;min-width:60px;max-width:280px}
+  .bubble .chat-table{width:100%;border-collapse:collapse;font-size:12.5px;margin:.2em 0;border-radius:8px;overflow:hidden;border:1px solid var(--border)}
+  .bubble .chat-table th{background:var(--panel2);font-size:10.5px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);padding:5px 8px;white-space:nowrap}
+  .bubble .chat-table td{padding:4px 8px;border-bottom:1px solid var(--border);overflow-wrap:anywhere;word-break:break-word;vertical-align:top;min-width:60px;max-width:280px;line-height:1.4}
   .bubble .chat-table tr:last-child td{border-bottom:0}
   .bubble .chat-table tbody tr:nth-child(even){background:color-mix(in srgb,var(--panel2) 60%,transparent)}
   .bubble .chat-table tbody tr:hover{background:color-mix(in srgb,var(--accent) 6%,transparent)}
@@ -273,6 +282,53 @@
   .tbl-toggle-row td{padding:4px 8px!important;background:var(--panel2)!important;border-bottom:0!important}
   .tbl-more-btn{font-size:11px;padding:2px 10px;border-radius:12px;border:1px solid var(--border);background:transparent;color:var(--accent);cursor:pointer;width:100%;text-align:center}
   .tbl-more-btn:hover{background:color-mix(in srgb,var(--accent) 10%,transparent)}
+  /* ---- Handoffs & Agents: compact, scannable cards ---- */
+  .ha-filter{display:flex;gap:4px;flex-wrap:wrap;align-items:center;margin-bottom:8px}
+  .ha-fbtn{border:1px solid var(--border);background:var(--panel2);color:var(--muted);
+    border-radius:14px;padding:2px 9px;font-size:10.5px;font-weight:600;cursor:pointer;white-space:nowrap}
+  .ha-fbtn.on{background:var(--accent);border-color:var(--accent);color:#fff}
+  .ha-search{flex:1;min-width:105px;background:var(--bg);color:var(--text);
+    border:1px solid var(--border);border-radius:7px;padding:4px 8px;font:inherit;font-size:11.5px}
+  .ha-search:focus{outline:none;border-color:var(--accent)}
+  .ha-card{border:1px solid var(--border);border-left:3px solid var(--muted);border-radius:8px;
+    background:var(--panel2);padding:7px 9px;margin-bottom:6px;min-width:0}
+  .ha-card[hidden]{display:none}
+  .ha-card.ha-done{border-left-color:var(--good)}
+  .ha-card.ha-running{border-left-color:var(--accent)}
+  .ha-card.ha-blocked{border-left-color:var(--bad)}
+  .ha-card.ha-waiting{border-left-color:var(--warn)}
+  .ha-row{display:flex;align-items:center;gap:6px;min-width:0}
+  .ha-summary{flex:1;min-width:0;font-size:12px;font-weight:600;
+    white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .ha-pill{display:inline-flex;align-items:center;border-radius:12px;padding:0 7px;
+    font-size:9.5px;font-weight:800;letter-spacing:.03em;border:1px solid currentColor;flex:0 0 auto}
+  .ha-pill.ha-done{color:var(--good);background:color-mix(in srgb,var(--good) 10%,transparent)}
+  .ha-pill.ha-running{color:var(--accent);background:color-mix(in srgb,var(--accent) 10%,transparent)}
+  .ha-pill.ha-blocked{color:var(--bad);background:color-mix(in srgb,var(--bad) 10%,transparent)}
+  .ha-pill.ha-waiting{color:var(--warn);background:color-mix(in srgb,var(--warn) 10%,transparent)}
+  .ha-meta{display:flex;gap:5px;align-items:center;flex-wrap:wrap;font-size:10.5px;
+    color:var(--muted);margin-top:4px}
+  .ha-badge,.ha-chip{display:inline-flex;align-items:center;gap:3px;border:1px solid var(--border);
+    border-radius:12px;padding:1px 7px;font-size:10px;background:var(--panel);white-space:nowrap}
+  .ha-badge.ha-proj{color:var(--accent);border-color:color-mix(in srgb,var(--accent) 35%,var(--border))}
+  .ha-chip.ha-model{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:9.5px}
+  .ha-elapsed{font-weight:600;color:var(--muted);font-variant-numeric:tabular-nums}
+  .ha-details-btn{padding:2px 8px;font-size:10.5px}
+  .ha-actions{display:inline-flex;gap:4px;align-items:center;margin-left:auto}
+  .ha-actions button{padding:2px 8px;font-size:10.5px}
+  .ha-acked{color:var(--good);font-weight:700;font-size:10.5px}
+  .ha-details{margin-top:7px;border-top:1px dashed var(--border);padding-top:7px;font-size:11.5px}
+  .ha-details[hidden]{display:none}
+  .ha-sec{margin-bottom:5px}
+  .ha-sec>b{display:block;font-size:9.5px;text-transform:uppercase;letter-spacing:.5px;
+    color:var(--muted);margin-bottom:2px}
+  .ha-sec>div{white-space:pre-wrap;word-break:break-word;overflow-wrap:anywhere}
+  .ha-full-output{background:var(--bg);border:1px solid var(--border);border-radius:7px;
+    padding:6px 8px;margin:0;max-height:220px;overflow:auto;white-space:pre-wrap;
+    word-break:break-word;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:10.5px}
+  .ha-kpis>summary{cursor:pointer;font-size:10.5px;color:var(--muted);font-weight:600;
+    text-transform:uppercase;letter-spacing:.4px}
+  .ha-empty{padding:6px 2px}
   /* ---- topology tab ---- */
   .topo-toolbar{display:flex;gap:7px;margin-bottom:10px;align-items:center;flex-wrap:wrap}
   .topo-canvas{width:100%;border:1px solid var(--border);border-radius:9px;background:var(--panel2);overflow:hidden}
@@ -366,8 +422,9 @@
   @keyframes tab-in{from{opacity:0;transform:translateY(2px)}to{opacity:1;transform:none}}
 
   /* chat stream + rich rendering */
-  .stream{scroll-behavior:smooth;overscroll-behavior:contain;padding:22px 22px 12px;gap:13px}
-  .bubble{box-shadow:var(--shadow-sm);transition:border-color .16s var(--ease);overflow-x:auto;overflow-wrap:anywhere}
+  .stream{scroll-behavior:smooth;overscroll-behavior:contain;padding:18px 20px 10px;gap:11px}
+  .bubble{box-shadow:var(--shadow-sm);transition:border-color .16s var(--ease);overflow-x:auto;overflow-wrap:anywhere;line-height:1.45}
+  .bubble br{line-height:1}
   .bubble pre{background:color-mix(in srgb,var(--panel2) 80%,var(--bg));border:1px solid var(--border);border-radius:8px;padding:9px 11px;overflow-x:auto;margin:.5em 0;font-size:12px;line-height:1.55}
   .bubble pre code{background:transparent;padding:0;border:0;font-size:12px}
   .bubble code{font-size:12px}
@@ -452,6 +509,15 @@
   .bottleneck-strip{gap:6px;padding:4px 0 0}
   .bottleneck-hint{border-radius:12px;transition:border-color .16s var(--ease),background-color .16s var(--ease)}
   .runner-saturation-chip,.crew-lane-pill{border-radius:12px;transition:border-color .16s var(--ease)}
+  /* bottleneck summary bar: collapsed by default */
+  .bottleneck-summary-bar{display:flex;align-items:center;gap:8px;padding:5px 11px;min-height:28px;
+    border:1px solid var(--border);border-radius:9px;background:var(--panel2);cursor:pointer;
+    font-size:11px;color:var(--muted);transition:all .2s var(--ease)}
+  .bottleneck-summary-bar:hover{border-color:color-mix(in srgb,var(--accent) 45%,var(--border));background:color-mix(in srgb,var(--accent) 6%,var(--panel))}
+  .bottleneck-summary-bar.open{border-color:var(--accent);background:color-mix(in srgb,var(--accent) 12%,var(--panel))}
+  .bottleneck-summary-toggle{font-size:9px;color:var(--muted);transition:transform .2s var(--ease);flex:0 0 auto}
+  .bottleneck-summary-bar.open .bottleneck-summary-toggle{transform:rotate(90deg)}
+  .bottleneck-expanded{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px;padding:7px 0;animation:tab-in .18s var(--ease)}
 
   /* train tab */
   .sec-h{font-size:10px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.06em;margin:12px 0 6px}
@@ -555,7 +621,7 @@
     <h1>VOYAGE</h1>
   </div>
   <span class="sub" id="program-sub" hidden>loading…</span>
-  <select id="project-select" title="Active project" aria-label="Active project"><option value="">All projects</option></select>
+  <select id="project-select" title="Active project" aria-label="Active project"><option value="">All Projects</option></select>
   <span id="live-status-pill" class="pill run-pill" style="display:none"></span>
   <div class="spacer"></div>
   <span class="pill monitor-pill" id="monitor-pill" onclick="toggleMonitor()" title="Monitor">Monitor · …</span>
@@ -583,7 +649,13 @@
 <section class="crew-strip" id="crew-strip" aria-label="Live crew activity">
   <div id="active-lanes" class="active-lanes"></div>
   <div id="stuck-cards" class="stuck-cards" style="display:none"></div>
-  <div id="bottleneck-strip" class="bottleneck-strip" style="display:none"></div>
+  <div id="bottleneck-container" style="display:none;width:100%">
+    <div id="bottleneck-summary" class="bottleneck-summary-bar" onclick="toggleBottleneckExpanded(event)" role="button" aria-expanded="false">
+      <span class="bottleneck-summary-toggle">▶</span>
+      <span class="bottleneck-summary-text">● Idle</span>
+    </div>
+    <div id="bottleneck-strip" class="bottleneck-expanded" hidden></div>
+  </div>
 </section>
 
 <div class="grid" id="grid">
@@ -704,6 +776,66 @@ function stripShellNoise(s){
   return s.split('\n').filter(ln=>!SHELL_NOISE_RX.some(rx=>rx.test(ln))).join('\n');
 }
 
+// Defense-in-depth: scrub any raw filesystem paths that slipped through the backend.
+// Never leave a username, host path, or file:// URL in a chat bubble.
+const _PATH_SCRUB_RX=/(?<![\w:])(?:file:\/\/)?(?:\/(?:Users|home|private|tmp|var|opt|root|mnt|srv|media|workspace|usr|etc)(?:\/[^\s|,;"'<>`*)\]]*)?|~\/[^\s|,;"'<>`*)\]]*)/gi;
+function _shortPathLabel(raw){
+  let s=String(raw||'').replace(/^file:\/\//i,'').replace(/\/+$/,'').replace(/[.,;:!?)\]}'`*"]+$/,'');
+  let segs=s.split('/').filter(x=>x&&x!=='.'&&x!=='..');
+  if(!segs.length)return 'local file';
+  const root=segs[0].toLowerCase();
+  if(root==='users'||root==='home'){
+    if(segs.length<=2)return '~';
+    segs=segs.slice(2);
+  }else{
+    segs=segs.slice(1);
+  }
+  segs=segs.filter(x=>x!=='...'&&x!=='…'&&x.replace(/\./g,'')!=='');
+  if(!segs.length)return 'local file';
+  let base=segs[segs.length-1].replace(/[.,;:!?)\]}'`*"]+$/,'');
+  if(!base)return 'local file';
+  if(base.length>36||/^[0-9a-fA-F-]{16,}$/.test(base)){
+    for(let i=segs.length-2;i>=0;i--){
+      const seg=segs[i];
+      if(seg.length<=32&&!/^[0-9a-fA-F-]{16,}$/.test(seg)&&!['brain','.gemini','antigravity','work','scratch'].includes(seg.toLowerCase()))return seg;
+    }
+    return 'local file';
+  }
+  return base;
+}
+function scrubPaths(s){
+  return String(s||'').replace(_PATH_SCRUB_RX,m=>_shortPathLabel(m));
+}
+// Humanize old/stored table cells: strip raw system chatter & rule dumps.
+function cleanCellText(t){
+  let s=String(t==null?'':t);
+  if(/CRITICAL HARD SECURITY RULE|NEVER VIOLATE/i.test(s))return 'Security rules context';
+  const hadKick=/monitor[\s-]?kick/i.test(s);
+  s=s.replace(/^\s*\[?MONITOR-KICK\s*#?\d*\]?\s*/i,'').replace(/^\s*Monitor kick\s*\[[^\]]*\]:?\s*/i,'');
+  const seen=new Set();
+  s=s.split(/\s*;\s*/).filter(ch=>{
+    if(/monitor[\s-]?kick/i.test(ch))return false;
+    const k=ch.trim().toLowerCase();
+    if(!k||seen.has(k))return false;
+    seen.add(k);return true;
+  }).join('; ');
+  s=s.replace(/Ran\s+[^:\n]{1,60}?\s+live for:\s*/gi,'Ran worker: ');
+  s=s.replace(/\[[A-Za-z0-9 ]+ CLI\]\s*/gi,'').replace(/\[Bash watcher\]\s*/gi,'');
+  s=s.replace(/handoff status=blocked;?\s*/gi,'');
+  s=s.replace(/blocked non-gate task:\s*/gi,'Blocked: ');
+  s=s.replace(/stall=([A-Z0-9_]+);?\s*/gi,'stall $1; ');
+  s=s.replace(/No live backend call made \(unconfigured\)\.?/gi,'Not executed (no live backend configured)');
+  s=s.replace(/⚠?\s*FAKE_SUCCESS_OR_STUB\s*:?\s*/gi,'Stub backend — ');
+  if(!s.trim())return hadKick?'Monitor health check':'—';
+  const dumpRx=/(?:exit=\d+\s+model=|model=[a-z0-9_.-]+\s+#\s*Handoff|#\s*Handoff\s*[—:-]|\[api\]\s+(?:running|queued)\s+done=|=== STEP \d|\bstdout:|\bstderr:)/i;
+  if(dumpRx.test(s)){
+    const head=s.split(dumpRx)[0].replace(/^[\s\-—;:,]+|[\s\-—;:,]+$/g,'');
+    s=(head.length>=12&&head.length<=140)?head:'Worker log captured — open task logs for details';
+  }
+  s=s.replace(/\s+/g,' ').trim().replace(/^[ ;,]+|[ ;,]+$/g,'');
+  return s||(hadKick?'Monitor health check':'—');
+}
+
 let _mermaidReady=false;
 function _ensureMermaid(){
   if(_mermaidReady)return;
@@ -774,7 +906,11 @@ function renderActionButtons(html){
 // md(): full markdown renderer with <details>, <br> in table cells, Mermaid, action buttons
 // ZERO raw JSON: strip action blocks & convert raw JSON to formatted events
 function md(src){
-  let raw=stripShellNoise(src||'');
+  let raw=String(src||'').replace(/\r\n?/g,'\n');
+  raw=scrubPaths(stripShellNoise(raw));
+  raw=raw.replace(/[ \t]+\n/g,'\n');
+  // Collapse 3+ consecutive newlines to 2 (prevent large blank spaces in bubbles).
+  raw=raw.replace(/\n{3,}/g,'\n\n').trim();
   // Strip repetitive dispatch boilerplate (summarized to 1-liner)
   raw=raw.replace(/Ran Claude CLI live for:[^\n]*/gi, '');
   raw=raw.replace(/Monitor kick \[[^\]]+\]:[^\n]*/gi, '');
@@ -809,16 +945,20 @@ function md(src){
       processed.push(ln);
     }
     chunk=processed.join('\n');
-    // Handle raw <details>...</details> blocks (pass through as real HTML)
-    // We render them as HTML accordions — but to avoid XSS, we only allow <details><summary>
+    // Handle raw <details>...</details> blocks (pass through as real HTML).
+    // Stash each body so its markdown (tables/bullets) renders inside the
+    // accordion instead of leaking into the bubble as raw pipe rows.
+    const _detBlocks=[];
     chunk=chunk.replace(/<details>([\s\S]*?)<\/details>/g,(_,inner)=>{
       const sumM=inner.match(/<summary>([\s\S]*?)<\/summary>/);
-      const sumTxt=sumM?sumM[1]:'Details';
-      const body=inner.replace(/<summary>[\s\S]*?<\/summary>/,'');
-      return`\x00DETAILS\x00${esc(sumTxt)}\x00${body.trim()}\x00ENDDETAILS\x00`;
+      const sumTxt=sumM?sumM[1].trim():'Details';
+      const body=inner.replace(/<summary>[\s\S]*?<\/summary>/,'').trim();
+      _detBlocks.push({summary:sumTxt,body});
+      return`\n\x00DETAILS:${_detBlocks.length-1}\x00\n`;
     });
     const lns=esc(chunk).split('\n'); let inList=false,inTable=false,tableRows=[];
     const inline=t=>{
+      t=String(t||'').trim();
       t=t.replace(/\*\*([^*]+)\*\*/g,'<b>$1</b>').replace(/`([^`]+)`/g,'<code>$1</code>');
       t=renderActionButtons(t);
       return t;
@@ -829,10 +969,10 @@ function md(src){
       const nonSep=tableRows.filter(r=>!isSep(r));
       if(!nonSep.length){tableRows=[];inTable=false;return;}
       const [hdr,...body]=nonSep;
-      const ths=hdr.split('|').filter((_,i,a)=>i>0&&i<a.length-1).map(c=>`<th>${inline(c.trim())}</th>`).join('');
+      const ths=hdr.split('|').filter((_,i,a)=>i>0&&i<a.length-1).map(c=>`<th>${inline(cleanCellText(c))}</th>`).join('');
       const trs=body.map(r=>{
         const cells=r.split('|').filter((_,i,a)=>i>0&&i<a.length-1).map(c=>{
-          const cellHtml=inline(c.trim()).replace(/&lt;br\s*\/?&gt;/gi,'<br>');
+          const cellHtml=inline(cleanCellText(c)).replace(/&lt;br\s*\/?&gt;/gi,'<br>').replace(/\s*<br>\s*/gi,'<br>');
           return`<td>${statusPill(cellHtml)}</td>`;
         }).join('');
         return`<tr>${cells}</tr>`;
@@ -843,26 +983,28 @@ function md(src){
       const hiddenRows=hasMany?trs.split('</tr>').slice(5).join('</tr>')+(body.length>5?'</tr>':''):'';
       const collapseBtn=hasMany?`<tr class="tbl-toggle-row"><td colspan="99"><button class="tbl-more-btn" onclick="toggleTableRows('${tblId}')">Show all ${body.length} rows ▼</button></td></tr>`:'';
       const tbodyContent=hasMany?visRows+`<tbody id="${tblId}-more" hidden>${hiddenRows}</tbody>`+collapseBtn:trs;
-      html+=`<table class="chat-table"><thead><tr>${ths}</tr></thead><tbody>${tbodyContent}</tbody></table>`;
+      segHtml+=`<table class="chat-table"><thead><tr>${ths}</tr></thead><tbody>${tbodyContent}</tbody></table>`;
       tableRows=[];inTable=false;
     };
     let segHtml='';
     for(let ln of lns){
       if(ln.trim().startsWith('<!-- JSON')){continue;}
-      // Reconstruct <details> placeholders
-      if(ln.includes('\x00DETAILS\x00')){
+      // Reconstruct <details> placeholders and render their body as markdown.
+      const dm=ln.trim().match(/^\x00DETAILS:(\d+)\x00$/);
+      if(dm){
         if(inList){segHtml+='</ul>';inList=false;}
         if(inTable){flushTable();}
-        const m=ln.match(/\x00DETAILS\x00(.*?)\x00([\s\S]*?)\x00ENDDETAILS\x00/);
-        if(m){segHtml+=`<details><summary>${m[1]}</summary><div class="det-body">${m[2]}</div></details>`;}
+        const d=_detBlocks[Number(dm[1])];
+        if(d)segHtml+=`<details><summary>${inline(esc(d.summary))}</summary><div class="det-body">${md(d.body)}</div></details>`;
         continue;
       }
       const isTableRow=/^\|/.test(ln.trim())||/^[\s\-:]+(?:\|[\s\-:]*)+$/.test(ln.trim());
       if(isTableRow){if(inList){segHtml+='</ul>';inList=false;}inTable=true;tableRows.push(ln.trim());continue;}
       if(inTable){flushTable();}
+      if(/^(-{3,}|\*{3,}|_{3,})$/.test(ln.trim())){if(inList){segHtml+='</ul>';inList=false;}segHtml+='<hr>';continue;}
       if(/^### /.test(ln)){if(inList){segHtml+='</ul>';inList=false;}segHtml+='<h3>'+inline(ln.slice(4))+'</h3>';continue;}
-      if(/^## /.test(ln)){if(inList){segHtml+='</ul>';inList=false;}segHtml+='<h2 style="font-size:14px;margin:.4em 0">'+inline(ln.slice(3))+'</h2>';continue;}
-      if(/^# /.test(ln)){if(inList){segHtml+='</ul>';inList=false;}segHtml+='<h2 style="font-size:15px;margin:.4em 0;font-weight:800">'+inline(ln.slice(2))+'</h2>';continue;}
+      if(/^## /.test(ln)){if(inList){segHtml+='</ul>';inList=false;}segHtml+='<h2 style="font-size:14px;margin:.2em 0 .1em">'+inline(ln.slice(3))+'</h2>';continue;}
+      if(/^# /.test(ln)){if(inList){segHtml+='</ul>';inList=false;}segHtml+='<h2 style="font-size:15px;margin:.2em 0 .1em;font-weight:800">'+inline(ln.slice(2))+'</h2>';continue;}
       if(/^[-*] /.test(ln)){if(!inList){segHtml+='<ul>';inList=true;}segHtml+='<li>'+inline(ln.slice(2))+'</li>';continue;}
       if(inList){segHtml+='</ul>';inList=false;}
       if(ln.trim()==='')continue;
@@ -872,7 +1014,7 @@ function md(src){
     if(inList)segHtml+='</ul>';
     html+=segHtml;
   }
-  return html;
+  return html.trim();
 }
 
 window.toggleTableRows=(id)=>{
@@ -947,18 +1089,28 @@ let ME=null; // {person_id, email}
 let SEL_MEMBER=null;
 // Active project scope; '' means all-projects (default)
 let SEL_PROJECT='';
+let PROJECTS=[];
 // Live crew strip state
 let AGENTS=[], MON_STATUS={}, TELEM={}, KPI={};
 const CAPTAIN_DISABLE_LIVE = false;
 
+function projectName(id){
+  if(!id)return '—';
+  const p=(PROJECTS||[]).find(x=>String(x.id)===String(id));
+  return p?(p.name||p.id):String(id);
+}
+
 async function loadProjects(){
   try{
     const r=await api('GET','/api/projects');
-    const projects=r.projects||[];
+    PROJECTS=r.projects||[];
     const sel=$('#project-select');
     if(!sel)return;
-    sel.innerHTML='<option value="">All projects</option>'+
-      projects.map(p=>`<option value="${escAttr(p.id)}" ${SEL_PROJECT===p.id?'selected':''}>${esc(p.name||p.id)}</option>`).join('');
+    const ids=PROJECTS.map(p=>String(p.id));
+    if(SEL_PROJECT&&!ids.includes(String(SEL_PROJECT)))SEL_PROJECT='';
+    sel.innerHTML='<option value="">All Projects</option>'+
+      PROJECTS.map(p=>`<option value="${escAttr(p.id)}" ${SEL_PROJECT===p.id?'selected':''}>${esc(p.name||p.id)}</option>`).join('');
+    sel.value=SEL_PROJECT;
     sel.onchange=async()=>{
       SEL_PROJECT=sel.value;
       CURRENT=null;_saveThreadId(null);
@@ -1265,7 +1417,7 @@ window.toggleTaskLogs=(taskId,btn)=>{
 
 async function loadTracksTab(){
   const [{tracks},{locks},{tasks}]=await Promise.all([
-    api('GET',scopedUrl('/api/tracks')),api('GET','/api/team/locks'),api('GET',scopedUrl('/api/tasks'))]);
+    api('GET',scopedUrl('/api/tracks')),api('GET',scopedUrl('/api/team/locks')),api('GET',scopedUrl('/api/tasks'))]);
   BOARD=tracks; LOCKS=locks||[]; TASKS=tasks||[];
   const taskTrack={}; TASKS.forEach(t=>{if(t.id)taskTrack[t.id]=t.track_id;});
   const selIds=SEL_MEMBER?memberTrackIds(SEL_MEMBER,taskTrack):null;
@@ -1324,31 +1476,227 @@ window.releaseLock=async(key,owner)=>{
   await refreshPanel();
 };
 
+// ---- Handoffs & Agents: compact, scannable cards + filters ----
+let HANDOFFS=[], ACKS=[], AGENT_RUNS=[], AGENT_KPIS={};
+const HA_OPEN=new Set();
+const HA_STATE={handoffs:{filter:'all',q:''},agents:{filter:'all',q:''}};
+function handoffSummary(raw, maxLen=90){
+  let s=String(raw==null?'':raw);
+  s=s.replace(/```[\s\S]*?```/g,' ');
+  let obj=null;
+  try{obj=JSON.parse(s.trim());}catch(_){}
+  if(obj&&typeof obj==='object'&&!Array.isArray(obj)){
+    s=String(obj.summary||obj.message||obj.text||obj.title||obj.output||obj.result||'Worker event');
+  }
+  s=cleanCellText(s);
+  s=scrubPaths(s);
+  s=s.replace(/\{[\s\S]*?\}/g,' ').replace(/\[[\s\S]*?\]/g,' ');
+  s=s.replace(/(?:file:\/\/|\/[\w.@-]+){2,}\S*/g,' ');
+  s=s.replace(/\b[0-9a-f]{8}-[0-9a-f-]{16,}\b/gi,' ');
+  s=s.replace(/\b[0-9a-f]{12,}\b/gi,' ');
+  s=s.replace(/\b(?:exit|model|status|result|output|summary|error)\s*=\s*\S+/gi,' ');
+  s=s.replace(/^[#>*\-\s]+/,'').replace(/\s+/g,' ').trim();
+  if(!s)s='—';
+  if(maxLen&&s.length>maxLen){
+    const cut=s.slice(0,maxLen-1);
+    const sp=cut.lastIndexOf(' ');
+    s=(sp>maxLen*0.55?cut.slice(0,sp):cut).replace(/[\s\-—;:,./]+$/,'')+'…';
+  }
+  return s;
+}
+function handoffStatusInfo(h){
+  const st=String((h&&h.status)||'').toLowerCase();
+  const acked=!!(h&&(h.acked===1||h.acked===true||h.acked==='1'));
+  if(['blocked','failed','error'].includes(st))
+    return{key:'blocked',label:'BLOCKED',cls:'blocked'};
+  if(['running','active','starting','in_progress'].includes(st))
+    return{key:'running',label:'RUNNING',cls:'running'};
+  if(['done','completed','success'].includes(st))
+    return acked?{key:'done',label:'DONE',cls:'done'}
+      :{key:'awaiting_ack',label:'WAITING',cls:'waiting'};
+  if(['awaiting_ack','waiting','pending','queued'].includes(st)||!st)
+    return acked?{key:'done',label:'DONE',cls:'done'}
+      :{key:'awaiting_ack',label:'WAITING',cls:'waiting'};
+  return{key:'waiting',label:'WAITING',cls:'waiting'};
+}
+function agentStatusInfo(a){
+  const phase=String((a&&a.phase)||'').toLowerCase();
+  const st=String((a&&a.status)||'').toLowerCase();
+  if(a&&(a.stuck||a.watchdog_reason||a.stall_reason))
+    return{key:'blocked',label:'BLOCKED',cls:'blocked'};
+  if((a&&a.finished_at)||['done','complete','completed'].includes(phase)||['done','completed'].includes(st))
+    return{key:'done',label:'DONE',cls:'done'};
+  if(['pending','queued','waiting'].includes(phase)||['pending','queued','waiting'].includes(st))
+    return{key:'waiting',label:'WAITING',cls:'waiting'};
+  if(a&&(a.run_id||a.started_at||['running','active','starting'].includes(phase)))
+    return{key:'running',label:'RUNNING',cls:'running'};
+  return{key:'waiting',label:'WAITING',cls:'waiting'};
+}
+function haFilterBar(tab){
+  const st=HA_STATE[tab]||{filter:'all',q:''};
+  const defs=[['all','All'],['running','Running'],['awaiting_ack','Awaiting ACK'],['blocked','Blocked'],['done','Done']];
+  const btns=defs.map(([k,l])=>`<button type="button" class="ha-fbtn ${st.filter===k?'on':''}" data-ha-filter="${k}" aria-pressed="${st.filter===k}" onclick="setHAFilter('${tab}','${k}')">${l}</button>`).join('');
+  return `<div class="ha-filter" role="toolbar" aria-label="${tab==='agents'?'Filter agent runs':'Filter handoffs'}">${btns}
+    <input class="ha-search" id="ha-search-${tab}" type="search" placeholder="Search ${tab==='agents'?'agents':'handoffs'}…" aria-label="Search ${tab==='agents'?'agents':'handoffs'}" value="${escAttr(st.q)}" oninput="setHASearch('${tab}',this.value)">
+  </div>`;
+}
+function applyHAFilter(tab){
+  const st=HA_STATE[tab]||{filter:'all',q:''};
+  const root=$('#tab-'+tab); if(!root)return;
+  const q=String(st.q||'').trim().toLowerCase();
+  const cards=root.querySelectorAll('.ha-card');
+  let visible=0;
+  cards.forEach(c=>{
+    const bucket=c.dataset.haStatus||'';
+    const hay=c.dataset.haSearch||'';
+    let show=(st.filter==='all'||bucket===st.filter);
+    if(show&&q)show=hay.includes(q);
+    c.hidden=!show;
+    if(show)visible++;
+  });
+  const empty=$('#ha-empty-'+tab);
+  if(empty)empty.hidden=!(cards.length>0&&visible===0);
+  root.querySelectorAll('.ha-fbtn').forEach(b=>{
+    const on=b.dataset.haFilter===st.filter;
+    b.classList.toggle('on',on);
+    b.setAttribute('aria-pressed',String(on));
+  });
+}
+window.setHAFilter=(tab,k)=>{
+  if(!HA_STATE[tab])return;
+  HA_STATE[tab].filter=k;
+  applyHAFilter(tab);
+};
+window.setHASearch=(tab,v)=>{
+  if(!HA_STATE[tab])return;
+  HA_STATE[tab].q=String(v||'');
+  applyHAFilter(tab);
+};
+function haElapsedHtml(startV,endV,live){
+  const startE=_startEpoch(startV);
+  const nowE=Math.floor(Date.now()/1000);
+  const endE=endV?Math.min(nowE,_startEpoch(endV)):nowE;
+  const elapsed=Math.max(0,endE-startE);
+  if(live&&!endV)return `<span class="ha-elapsed num" data-started-at="${startE}">${fmtElapsed(elapsed)}</span>`;
+  return `<span class="ha-elapsed num">${fmtElapsed(elapsed)}</span>`;
+}
+window.toggleHandoffDetails=(id,btn)=>{
+  const el=document.getElementById('handoff-details-'+id);
+  if(!el)return;
+  const open=el.hidden;
+  el.hidden=!open;
+  if(open)HA_OPEN.add(id);else HA_OPEN.delete(id);
+  if(btn){btn.setAttribute('aria-expanded',String(open));btn.textContent=open?'Hide ▴':'Details ▾';}
+};
+window.toggleAgentDetails=(id,btn)=>{
+  const el=document.getElementById('agent-details-'+id);
+  if(!el)return;
+  const open=el.hidden;
+  el.hidden=!open;
+  if(open)HA_OPEN.add('ag:'+id);else HA_OPEN.delete('ag:'+id);
+  if(btn){btn.setAttribute('aria-expanded',String(open));btn.textContent=open?'Hide ▴':'Details ▾';}
+};
+window.rekickHandoff=async(taskId)=>{
+  if(!taskId){toast('No task linked to this handoff');return;}
+  const h=(HANDOFFS||[]).find(x=>x.task_id===taskId);
+  const label=(h&&(h.task_title||handoffSummary(h.summary,60)))||taskId;
+  try{
+    const r=await api('POST',`/api/tasks/${encodeURIComponent(taskId)}/wave`,{
+      intent:'Re-kick: '+label,actor:ME&&ME.person_id,project_id:SEL_PROJECT||undefined,
+      dry_run:!!CAPTAIN_DISABLE_LIVE});
+    if(r&&r.ok)toast('Re-kick dispatched');else toast('⛔ '+((r&&r.error)||'Re-kick failed'));
+  }catch(e){toast('⛔ Re-kick: '+e.message);}
+  await refreshPanel();
+};
 async function loadHandoffsTab(){
-  const {handoffs}=await api('GET',scopedUrl('/api/handoffs'));
-  const {acks}=await api('GET','/api/acks');
-  const ho=handoffs.map(h=>{
-    const gate=h.status==='blocked'?`<button class="sm" onclick="approveGate('${h.task_id}')">✓ Approve Gate</button>`:'';
-    const ack=h.acked?'<span class="st-done">ACKed</span>':`<button class="sm" onclick="ackHandoff('${h.id}')">ACK</button>`;
-    const summaryHtml=fmtEvent(h.summary);
-    return `<div class="feed-item ${h.status==='blocked'?'gatehi':''}"><div class="meta">
-      <span class="chip">${esc(h.runner)}</span>
-      <span class="st-${h.status==='blocked'?'blocked':'done'}">${esc(h.status)}</span>
-      <span class="spacer" style="flex:1"></span>${ack} ${gate}</div>
-      ${summaryHtml}</div>`;}).join('');
-  const ak=acks.map(a=>`<div class="feed-item"><div class="meta">
-      <span class="chip">ACK</span><span>${esc(a.status)}</span><span style="flex:1"></span>
-      <button class="sm" onclick="ackAction('${a.id}','ACK')">ACK</button>
-      <button class="sm" onclick="ackAction('${a.id}','KEEP')">Keep</button>
-      <button class="sm" onclick="ackAction('${a.id}','REMOVE')">Remove</button></div>
-      <div style="font-size:12px;margin-top:5px">${esc(a.deliverable)}</div></div>`).join('');
-  $('#tab-handoffs').innerHTML=(ho||'')+(ak||'')||'<span class="muted">No handoffs yet. Dispatch a worker.</span>';
+  const [{handoffs},{acks}]=await Promise.all([
+    api('GET',scopedUrl('/api/handoffs')),api('GET','/api/acks')]);
+  HANDOFFS=handoffs||[]; ACKS=acks||[];
+  renderHandoffsTab();
+}
+function renderHandoffsTab(){
+  const cards=(HANDOFFS||[]).map(h=>{
+    const info=handoffStatusInfo(h);
+    const pid=h.project_id||h.task_project_id||'';
+    const pname=projectName(pid);
+    const full=String(h.summary||h.task_title||h.whats_done||'—');
+    const shortTxt=handoffSummary(full,90);
+    const model=h.model||'';
+    const live=(info.key==='running');
+    const startIso=h.task_created_at||h.created_at||'';
+    const endIso=live?null:(h.task_updated_at||h.updated_at||h.created_at);
+    const elapsedHtml=haElapsedHtml(startIso,endIso,live);
+    const open=HA_OPEN.has(h.id);
+    const acked=!!(h.acked===1||h.acked===true||h.acked==='1');
+    const ackBtn=acked?'<span class="ha-acked">✓ ACKed</span>'
+      :`<button class="sm" onclick="ackHandoff('${escAttr(h.id)}')">ACK</button>`;
+    const gateBtn=(info.key==='blocked'&&h.task_id)
+      ?`<button class="sm" onclick="approveGate('${escAttr(h.task_id)}')">Approve Gate</button>`:'';
+    const rekickBtn=h.task_id
+      ?`<button class="sm" onclick="rekickHandoff('${escAttr(h.task_id)}')">Re-kick</button>`:'';
+    const gained=h.whats_gained||h.gained||h.task_title||'';
+    const next=h.whats_next||(info.key==='awaiting_ack'?'Review and ACK this handoff.':'—');
+    const hay=[shortTxt,h.runner,model,pname,h.task_title,h.whats_done,h.whats_next].filter(Boolean).join(' ').toLowerCase();
+    return `<div class="ha-card ha-${info.cls}" data-ha-tab="handoffs" data-ha-status="${info.key}" data-ha-search="${escAttr(hay)}">
+      <div class="ha-row">
+        <span class="ha-pill ha-${info.cls}" title="Status">${info.label}</span>
+        <span class="ha-summary" title="${escAttr(shortTxt)}">${esc(shortTxt)}</span>
+        <button class="sm ha-details-btn" aria-expanded="${open}" onclick="toggleHandoffDetails('${escAttr(h.id)}',this)">${open?'Hide ▴':'Details ▾'}</button>
+      </div>
+      <div class="ha-meta">
+        <span class="ha-badge ha-proj" title="Project">${esc(pname)}</span>
+        <span class="ha-chip" title="Runner">${esc(h.runner||'runner')}</span>
+        ${model?`<span class="ha-chip ha-model" title="Model">${esc(model)}</span>`:''}
+        <span class="ha-elapsed-wrap" title="Elapsed time">⏱ ${elapsedHtml}</span>
+        <span class="ha-actions">${ackBtn}${rekickBtn}${gateBtn}</span>
+      </div>
+      <div class="ha-details" id="handoff-details-${escAttr(h.id)}" ${open?'':'hidden'}>
+        <div class="ha-sec"><b>What's Done</b><div>${esc(h.whats_done||'—')}</div></div>
+        <div class="ha-sec"><b>What We Gained</b><div>${esc(gained||'—')}</div></div>
+        <div class="ha-sec"><b>What's Next</b><div>${esc(next)}</div></div>
+        <div class="ha-sec"><b>Full output</b><pre class="ha-full-output">${esc(h.summary||'—')}</pre></div>
+      </div>
+    </div>`;
+  }).join('');
+  const akHtml=(ACKS||[]).map(a=>{
+    const st=String(a.status||'').toLowerCase();
+    const done=(st==='acked'||st==='done'||a.action==='ACK'||a.action==='REMOVE');
+    const info=done?{key:'done',label:'DONE',cls:'done'}
+      :{key:'awaiting_ack',label:'WAITING',cls:'waiting'};
+    const shortTxt=handoffSummary(a.deliverable||'Deliverable',90);
+    const open=HA_OPEN.has('ack-'+a.id);
+    const hay=[shortTxt,a.status,a.action].filter(Boolean).join(' ').toLowerCase();
+    return `<div class="ha-card ha-${info.cls}" data-ha-tab="acks" data-ha-status="${info.key}" data-ha-search="${escAttr(hay)}">
+      <div class="ha-row">
+        <span class="ha-pill ha-${info.cls}" title="Status">${info.label}</span>
+        <span class="ha-summary" title="${escAttr(shortTxt)}">${esc(shortTxt)}</span>
+        <button class="sm ha-details-btn" aria-expanded="${open}" onclick="toggleHandoffDetails('ack-${escAttr(a.id)}',this)">${open?'Hide ▴':'Details ▾'}</button>
+      </div>
+      <div class="ha-meta">
+        <span class="ha-badge ha-proj" title="Project">${esc(projectName(SEL_PROJECT||''))}</span>
+        <span class="ha-chip">Deliverable</span>
+        <span class="ha-actions">
+          <button class="sm" onclick="ackAction('${escAttr(a.id)}','ACK')">ACK</button>
+          <button class="sm" onclick="ackAction('${escAttr(a.id)}','KEEP')">Keep</button>
+          <button class="sm" onclick="ackAction('${escAttr(a.id)}','REMOVE')">Remove</button>
+        </span>
+      </div>
+      <div class="ha-details" id="handoff-details-ack-${escAttr(a.id)}" ${open?'':'hidden'}>
+        <div class="ha-sec"><b>Deliverable</b><pre class="ha-full-output">${esc(a.deliverable||'—')}</pre></div>
+      </div>
+    </div>`;
+  }).join('');
+  $('#tab-handoffs').innerHTML=haFilterBar('handoffs')+
+    `<div class="ha-list" id="ha-list-handoffs">${cards||'<div class="muted ha-empty">No handoffs yet. Dispatch a worker.</div>'}</div>`+
+    '<div class="muted ha-empty" id="ha-empty-handoffs" hidden>No handoffs match this filter.</div>'+
+    (akHtml?`<div class="sec"><div class="muted" style="font-size:10.5px;text-transform:uppercase;letter-spacing:.5px;margin-bottom:6px">Deliverable ACKs</div>${akHtml}</div>`:'');
+  applyHAFilter('handoffs');
 }
 
 // ---- assignment queue: ranked suggested next moves + 1-click Claim ----
 async function loadAssignTab(){
   const [{assignments,suggestions},tasksResp]=await Promise.all([
-    api('GET','/api/team/assignments'),api('GET','/api/tasks')]);
+    api('GET',scopedUrl('/api/team/assignments')),api('GET',scopedUrl('/api/tasks'))]);
   TASKS=tasksResp.tasks||TASKS||[];
   const asg=assignments||[], sug=suggestions||[];
   const head=l=>`<div class="muted" style="font-size:10.5px;text-transform:uppercase;letter-spacing:.5px">${l}</div>`;
@@ -1416,7 +1764,7 @@ window.claimAssignment=async(id,m)=>{
 };
 
 async function loadCostTab(){
-  const [c,pool]=await Promise.all([api('GET','/api/cost'),api('GET','/api/team/pool')]);
+  const [c,pool]=await Promise.all([api('GET',scopedUrl('/api/cost')),api('GET','/api/team/pool')]);
   const pct=c.budget_usd?Math.min(100,100*c.total_usd/c.budget_usd):0;
   const byR=Object.entries(c.by_runner).map(([k,v])=>
     `<div class="cost-row"><span>${esc(k)} <span class="muted">·${v.n}</span></span><span class="num">$${(v.cost||0).toFixed(2)}</span></div>`).join('')||'<span class="muted">no spend yet</span>';
@@ -1488,48 +1836,77 @@ window.contributePool=async()=>{
 };
 
 async function loadAgentsTab(){
-  const [ag,kp]=await Promise.all([api('GET','/api/agents'),api('GET','/api/agents/kpis')]);
-  const {one_shot_by_model,phase_time_pct,top_stuck_causes,retry_waste_ratio,runs_spend_by_track}=kp;
-  const agents=(ag.agents||[]).filter(a=>!SEL_MEMBER||a.person_id===SEL_MEMBER);
-  const watchdog=(ag.watchdog||[]).filter(a=>!SEL_MEMBER||a.person_id===SEL_MEMBER);
+  const [ag,kp]=await Promise.all([
+    api('GET',scopedUrl('/api/agents')),api('GET',scopedUrl('/api/agents/kpis'))]);
+  AGENT_KPIS=kp||{};
+  AGENT_RUNS=((ag&&ag.agents)||[]).filter(a=>!SEL_MEMBER||a.person_id===SEL_MEMBER);
+  renderAgentsTab();
+}
+function renderAgentsTab(){
+  const kp=AGENT_KPIS||{};
+  const {one_shot_by_model={},phase_time_pct={},top_stuck_causes=[],retry_waste_ratio=0,runs_spend_by_track=[]}=kp;
   const head=l=>`<div class="muted" style="font-size:10.5px;text-transform:uppercase;letter-spacing:.5px">${l}</div>`;
   const osRows=Object.entries(one_shot_by_model||{}).map(([m,v])=>
-    `<div class="cost-row"><span>${esc(m||'—')} <span class="muted">·${v.total}</span></span><span class="num">${v.pct}% done</span></div>`).join('')||'<span class="muted">no runs yet</span>';
+    `<div class="cost-row"><span>${esc(m||'—')} <span class="muted">·${esc(v.total)}</span></span><span class="num">${esc(v.pct)}% done</span></div>`).join('')||'<span class="muted">no runs yet</span>';
   const phRows=Object.entries(phase_time_pct||{}).map(([p,v])=>
-    `<div class="cost-row"><span>${esc(p)}</span><span class="num">${v}%</span></div>`).join('')||'<span class="muted">—</span>';
+    `<div class="cost-row"><span>${esc(p)}</span><span class="num">${esc(v)}%</span></div>`).join('')||'<span class="muted">—</span>';
   const stuck=(top_stuck_causes||[]).map(s=>
-    `<span class="chip">${esc(s.stall_reason)}: ${s.count}</span>`).join('')||'<span class="muted">none</span>';
+    `<span class="chip">${esc(s.stall_reason)}: ${esc(s.count)}</span>`).join('')||'<span class="muted">none</span>';
   const trRows=(runs_spend_by_track||[]).map(r=>
-    `<div class="cost-row"><span>${esc(r.track)} <span class="muted">·${r.runs}</span></span><span class="num">$${(r.spend||0).toFixed(2)}</span></div>`).join('')||'<span class="muted">—</span>';
-  const wdItems=watchdog.map(a=>`<div class="wd-item">
-    <div class="meta"><span class="chip" style="border-color:var(--warn);color:var(--warn)">⚠ ${esc(a.watchdog_reason||a.stall_reason||'stuck')}</span>
-      <span class="chip">${esc(a.member_name||memberName(a.person_id)||'unassigned')}</span>
-      <span>${esc(a.runner_id||'')}</span><span>${esc(a.phase||'')}</span>
-      <span style="flex:1"></span>
-      <button class="sm" onclick="killAgent('${escAttr(a.run_id)}')">Kill</button>
-      <button class="sm" onclick="rerouteAgent('${escAttr(a.run_id)}')">Reroute</button></div>
-    <div style="font-size:12px;margin-top:5px">${esc(a.last_line||'')}</div>
-    <div class="muted" style="font-size:10.5px">${esc(a.run_id)} · ${esc(a.person_id||'')} · idle ${a.idle_s==null?'—':Number(a.idle_s).toFixed(0)+'s'} · heartbeat ${esc(a.heartbeat_at||'')}</div>
-  </div>`).join('')||'<span class="muted">No stuck runs.</span>';
-  const runItems=agents.map(a=>`<div class="feed-item ${a.stuck?'gatehi':''}">
-    <div class="meta"><span class="chip">${esc(a.runner_id)}</span><span>${esc(a.model||'')}</span>
-      <span class="chip">${esc(a.member_name||memberName(a.person_id)||'unassigned')}</span>
-      <span class="chip">${esc(a.phase||'')}</span>
-      ${a.stuck?`<span class="chip" style="border-color:var(--warn);color:var(--warn)">⚠ ${esc(a.watchdog_reason||a.stall_reason)}</span>`:''}
-      <span style="flex:1"></span>
-      <button class="sm" onclick="killAgent('${escAttr(a.run_id)}')">Kill</button>
-      <button class="sm" onclick="rerouteAgent('${escAttr(a.run_id)}')">Reroute</button></div>
-    <div style="font-size:12px;margin-top:5px">${esc(a.last_line||'')}</div>
-    <div class="muted" style="font-size:10.5px">${esc(a.run_id)} · ${esc(a.started_at||'')} · ${a.log_bytes||0} bytes</div>
-  </div>`).join('')||'<div class="muted">No active agent runs.</div>';
-  $('#tab-agents').innerHTML=`
-    <div class="cost-row"><b>Retry waste ratio</b><b class="num">${(retry_waste_ratio||0).toFixed(3)}</b></div>
-    <div class="sec">${head('Stuck watchdog')}<div style="margin-top:6px">${wdItems}</div></div>
-    <div class="sec">${head('Active agent runs')}<div style="margin-top:6px">${runItems}</div></div>
-    <div class="sec">${head('One-shot by model')}${osRows}</div>
-    <div class="sec">${head('Phase time %')}${phRows}</div>
-    <div class="sec">${head('Top stuck causes')}<div style="margin-top:6px">${stuck}</div></div>
-    <div class="sec">${head('Runs spend by track')}${trRows}</div>`;
+    `<div class="cost-row"><span>${esc(r.track)} <span class="muted">·${esc(r.runs)}</span></span><span class="num">$${(Number(r.spend)||0).toFixed(2)}</span></div>`).join('')||'<span class="muted">—</span>';
+  const cards=(AGENT_RUNS||[]).map(a=>{
+    const info=agentStatusInfo(a);
+    const rid=String(a.run_id||'');
+    const pid=a.project_id||'';
+    const pname=projectName(pid);
+    const member=a.member_name||memberName(a.person_id)||'unassigned';
+    const shortTxt=handoffSummary(a.last_line||a.task_title||a.phase||'Active run',90);
+    const startIso=a.started_at||'';
+    const endIso=a.finished_at||null;
+    const elapsedHtml=haElapsedHtml(startIso,endIso,!endIso&&info.key==='running');
+    const open=HA_OPEN.has('ag:'+rid);
+    const warn=(a.stuck||a.watchdog_reason||a.stall_reason)
+      ?`<span class="ha-badge" style="color:var(--warn);border-color:var(--warn)">⚠ ${esc(a.watchdog_reason||a.stall_reason||'stuck')}</span>`:'';
+    const hay=[shortTxt,a.runner_id,a.model,member,a.phase,pname,a.task_id].filter(Boolean).join(' ').toLowerCase();
+    return `<div class="ha-card ha-${info.cls}" data-ha-tab="agents" data-ha-status="${info.key}" data-ha-search="${escAttr(hay)}">
+      <div class="ha-row">
+        <span class="ha-pill ha-${info.cls}" title="Status">${info.label}</span>
+        <span class="ha-summary" title="${escAttr(shortTxt)}">${esc(shortTxt)}</span>
+        <button class="sm ha-details-btn" aria-expanded="${open}" onclick="toggleAgentDetails('${escAttr(rid)}',this)">${open?'Hide ▴':'Details ▾'}</button>
+      </div>
+      <div class="ha-meta">
+        <span class="ha-badge ha-proj" title="Project">${esc(pname)}</span>
+        <span class="ha-chip" title="Runner">${esc(a.runner_id||'runner')}</span>
+        ${a.model?`<span class="ha-chip ha-model" title="Model">${esc(a.model)}</span>`:''}
+        <span class="ha-chip" title="Crew member">${esc(member)}</span>
+        <span class="ha-badge" title="Phase">${esc(a.phase||'—')}</span>
+        <span class="ha-elapsed-wrap" title="Elapsed time">⏱ ${elapsedHtml}</span>
+        ${warn}
+        <span class="ha-actions">
+          <button class="sm" onclick="rekickAgent('${escAttr(rid)}')">Re-kick</button>
+          <button class="sm" onclick="killAgent('${escAttr(rid)}')">Kill</button>
+        </span>
+      </div>
+      <div class="ha-details" id="agent-details-${escAttr(rid)}" ${open?'':'hidden'}>
+        <div class="ha-sec"><b>What's Done</b><div>${esc(a.whats_done||('Phase: '+(a.phase||'—')))}</div></div>
+        <div class="ha-sec"><b>What We Gained</b><div>${esc(a.task_title||a.intent||'—')}</div></div>
+        <div class="ha-sec"><b>What's Next</b><div>${esc(a.whats_next||'Awaiting next heartbeat')}</div></div>
+        <div class="ha-sec"><b>Full output</b><pre class="ha-full-output">${esc(a.last_line||'No output captured yet.')}</pre></div>
+        <div class="muted" style="font-size:10.5px">${esc(rid)} · ${esc(a.person_id||'')} · idle ${a.idle_s==null?'—':Number(a.idle_s).toFixed(0)+'s'} · heartbeat ${esc(a.heartbeat_at||'')}</div>
+      </div>
+    </div>`;
+  }).join('');
+  $('#tab-agents').innerHTML=haFilterBar('agents')+
+    `<div class="ha-list" id="ha-list-agents">${cards||'<div class="muted ha-empty">No active agent runs.</div>'}</div>`+
+    '<div class="muted ha-empty" id="ha-empty-agents" hidden>No agent runs match this filter.</div>'+
+    `<details class="ha-kpis sec"><summary>Agent telemetry &amp; KPIs</summary>
+      <div class="cost-row"><b>Retry waste ratio</b><b class="num">${(Number(retry_waste_ratio)||0).toFixed(3)}</b></div>
+      <div style="margin-top:6px">${head('One-shot by model')}${osRows}</div>
+      <div style="margin-top:6px">${head('Phase time %')}${phRows}</div>
+      <div style="margin-top:6px">${head('Top stuck causes')}<div style="margin-top:4px">${stuck}</div></div>
+      <div style="margin-top:6px">${head('Runs spend by track')}${trRows}</div>
+    </details>`;
+  applyHAFilter('agents');
 }
 // ---- crew strip: active lanes + stuck cards + bottleneck metrics ----
 function fmtElapsed(s){const m=Math.floor(s/60),r=s%60;return m>0?m+'m '+r+'s':r+'s';}
@@ -1553,7 +1930,7 @@ function _runHops(a){
 }
 async function loadCrewStrip(){try{
   const [{agents},{locks},{runner_cooldowns},{members}]=await Promise.all([
-    api('GET','/api/agents'),api('GET','/api/team/locks'),api('GET','/api/monitor/status'),api('GET','/api/team/members')]);
+    api('GET',scopedUrl('/api/agents')),api('GET',scopedUrl('/api/team/locks')),api('GET','/api/monitor/status'),api('GET','/api/team/members')]);
   AGENTS=(agents||[]).filter(a=>!a.finished_at);
   LOCKS=locks||[];
   MEMBERS=members||[];
@@ -1680,7 +2057,8 @@ window.closeLaneDetail=()=>{
 function updateElapsedTimers(){
   document.querySelectorAll('[data-started-at]').forEach(el=>{
     const s=Math.floor(Date.now()/1000-parseFloat(el.dataset.startedAt||'0'));
-    const eEl=(el.classList&&el.classList.contains('lane-elapsed'))?el:el.querySelector('.lane-elapsed');
+    const eEl=(el.classList&&(el.classList.contains('lane-elapsed')||el.classList.contains('ha-elapsed')))
+      ?el:el.querySelector('.lane-elapsed,.ha-elapsed');
     if(eEl)eEl.textContent=fmtElapsed(s);
   });
 }
@@ -1784,18 +2162,23 @@ function computeStage(run){
   return{currentPhase:stages[idx]||'—',currentIdx:idx,states,stages};
 }
 async function renderBottleneckStrip(){
-  const strip=$('#bottleneck-strip');if(!strip)return;
+  const container=$('#bottleneck-container');
+  const strip=$('#bottleneck-strip');
+  if(!strip||!container)return;
   try{
     const data=await api('GET','/api/telemetry');
     const locks=await api('GET','/api/team/locks');
     TELEM=data||{};
     LOCKS=locks?.locks||[];
-    if(!data||!data.ok){if(_BOTTLENECK_SIG!==''){_BOTTLENECK_SIG='';strip.innerHTML='';strip.style.display='none';}return;}
+    if(!data||!data.ok){if(_BOTTLENECK_SIG!==''){_BOTTLENECK_SIG='';strip.innerHTML='';container.style.display='none';}return;}
     const html=[];
+    let slowestPhase='',slowestPct=0;
     if(data.kpis?.phase_time_pct){
       const phases=Object.entries(data.kpis.phase_time_pct);
       if(phases.length){const [phase,pct]=phases.reduce((a,b)=>(b[1]||0)>(a[1]||0)?b:a);
+      slowestPhase=phase;slowestPct=pct;
       html.push(`<span class="bottleneck-hint">Stage ${esc(phase)} slowest (${pct}%)</span>`);}}
+    let modelCount=0;
     (data.bottleneck_metrics||[]).slice(0,3).forEach(bm=>{
       if(bm.anomaly)html.push(`<span class="bottleneck-hint" title="${escAttr(bm.diagnosis||'')}">${esc(bm.runner||'runner')} wait ${Math.round(Number(bm.wait_s||0))}s</span>`);
     });
@@ -1810,6 +2193,7 @@ async function renderBottleneckStrip(){
         const total=isObj?Number(cnt.total||0):Number(cnt||0);
         const pct=isObj&&cnt.pct!=null?` · ${esc(cnt.pct)}% done`:'';
         html.push(`<span class="runner-telem-row">${esc(model)} · ${total} runs${pct}</span>`);
+        modelCount+=total;
       });
     }
     (LOCKS||[]).forEach(l=>{
@@ -1828,10 +2212,37 @@ async function renderBottleneckStrip(){
     const sig=html.join('');
     if(sig!==_BOTTLENECK_SIG){
       _BOTTLENECK_SIG=sig;
-      if(html.length){strip.innerHTML=sig;strip.style.display='';}else{strip.innerHTML='';strip.style.display='none';}
+      if(html.length){
+        strip.innerHTML=sig;
+        const summary=$('#bottleneck-summary');
+        if(summary){
+          let summaryText='● ';
+          if(AGENTS.length===0)summaryText+='Idle';
+          else if(slowestPhase)summaryText+=`Slowest: ${slowestPhase} (${slowestPct}%)`;
+          else summaryText+='Running';
+          const modelLabel=modelCount>0?` · ${modelCount} model runs`:'';
+          summaryText+=modelLabel;
+          if(MEMBERS.length>0)summaryText+=` · ${MEMBERS.length} crew`;
+          summary.querySelector('.bottleneck-summary-text').textContent=summaryText;
+        }
+        container.style.display='';
+      }else{
+        strip.innerHTML='';
+        container.style.display='none';
+      }
     }
   }catch(e){}
 }
+window.toggleBottleneckExpanded=(evt)=>{
+  evt.stopPropagation();
+  const summary=$('#bottleneck-summary');
+  const strip=$('#bottleneck-strip');
+  if(!summary||!strip)return;
+  const isOpen=!strip.hidden;
+  strip.hidden=isOpen;
+  summary.classList.toggle('open',!isOpen);
+  summary.setAttribute('aria-expanded',String(!isOpen));
+};
 window.showWaveForm=async(tid)=>{
   const modal=$('#wave-chain');
   if(!modal)return;
@@ -1849,7 +2260,7 @@ window.closeWaveForm=()=>{
 window.submitWave=async()=>{
   const tid=window._pendingWaveTaskId;const intent=$('#wave-intent').value.trim();
   if(!tid||!intent){toast('Task ID and intent required');return;}
-  try{const r=await api('POST',`/api/tasks/${tid}/wave`,{intent,actor:ME?.person_id,dry_run:!!CAPTAIN_DISABLE_LIVE});
+  try{const r=await api('POST',`/api/tasks/${tid}/wave`,{intent,actor:ME?.person_id,project_id:SEL_PROJECT||undefined,dry_run:!!CAPTAIN_DISABLE_LIVE});
   if(r.ok)toast('Wave dispatched: '+r.task_id);else toast('⛔ '+(r.error||'Wave failed'));}catch(e){toast('⛔ Wave: '+e.message);}
   $('#wave-intent').value='';window.closeWaveForm();
   await loadCrewStrip();
@@ -2163,7 +2574,7 @@ async function loadMonitor(){
     }
     // Update top-bar live status pill with active run count
     try{
-      const ag=await api('GET','/api/agents');
+      const ag=await api('GET',scopedUrl('/api/agents'));
       const active=(ag.agents||[]).filter(a=>!a.finished_at);
       const lsp=$('#live-status-pill');
       if(lsp){
@@ -2291,7 +2702,7 @@ window.openTopologyTab=()=>{
 };
 
 async function loadTopologyTab(){
-  const data=await api('GET','/api/topology');
+  const data=await api('GET',scopedUrl('/api/topology'));
   TOPO_DATA=data;
   renderTopology();
   loadTopologyHero();
