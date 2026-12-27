@@ -1849,6 +1849,10 @@ class Harness:
                         "status": "active",
                     },
                 }
+            if path == "/api/daemon/nodes":
+                person_id = self._me_person_id(headers)
+                nodes = db.list_daemon_nodes(c, person_id)
+                return 200, {"ok": True, "nodes": nodes}
         return 404, {"error": "not found"}
 
     def task_logs(self, c, task_id: str, limit: int = 200):
@@ -2638,6 +2642,113 @@ class Harness:
                 if resume_error:
                     out["resume_error"] = resume_error
                 return 200, out
+        # ---- daemon hub endpoints ----------------------------------------
+        if path == "/api/daemon/register":
+            import hashlib as _hl
+            person_id = self._me_person_id(headers)
+            name = (body.get("name") or "").strip()
+            workspace = (body.get("workspace") or "").strip()
+            if not name or not workspace:
+                return 400, {"error": "name and workspace are required"}
+            token = (body.get("token") or "").strip()
+            if not token:
+                return 400, {"error": "token is required"}
+            token_hash = _hl.sha256(token.encode()).hexdigest()
+            with self.conn() as c:
+                node = db.register_daemon_node(
+                    c, person_id=person_id, name=name, workspace=workspace,
+                    token_hash=token_hash)
+            return 200, {"ok": True, "node_id": node["id"],
+                         "person_id": person_id, "status": "online"}
+
+        if path == "/api/daemon/heartbeat":
+            node_id = (body.get("node_id") or "").strip()
+            if not node_id:
+                return 400, {"error": "node_id is required"}
+            person_id = self._me_person_id(headers)
+            with self.conn() as c:
+                node = db.get_daemon_node(c, node_id)
+                if not node or node.get("person_id") != person_id:
+                    return 404, {"error": "unknown node"}
+                if node.get("status") == "killed":
+                    return 410, {"error": "node has been killed"}
+                db.touch_daemon_node(c, node_id)
+            return 200, {"ok": True, "node_id": node_id}
+
+        if path == "/api/daemon/poll":
+            node_id = (body.get("node_id") or "").strip()
+            if not node_id:
+                return 400, {"error": "node_id is required"}
+            person_id = self._me_person_id(headers)
+            with self.conn() as c:
+                node = db.get_daemon_node(c, node_id)
+                if not node or node.get("person_id") != person_id:
+                    return 404, {"error": "unknown node"}
+                if node.get("status") == "killed":
+                    return 410, {"error": "node has been killed"}
+                db.touch_daemon_node(c, node_id)
+                job = db.claim_daemon_job(c, node_id=node_id, person_id=person_id)
+            return 200, {"ok": True, "job": job}
+
+        if path == "/api/daemon/result":
+            node_id = (body.get("node_id") or "").strip()
+            job_id = (body.get("job_id") or "").strip()
+            if not node_id or not job_id:
+                return 400, {"error": "node_id and job_id are required"}
+            person_id = self._me_person_id(headers)
+            try:
+                exit_code = int(body.get("exit_code", -1))
+            except (TypeError, ValueError):
+                exit_code = -1
+            with self.conn() as c:
+                node = db.get_daemon_node(c, node_id)
+                if not node or node.get("person_id") != person_id:
+                    return 404, {"error": "unknown node"}
+                result = db.finish_daemon_job(
+                    c, job_id=job_id, node_id=node_id, person_id=person_id,
+                    exit_code=exit_code,
+                    stdout=(body.get("stdout") or ""),
+                    stderr=(body.get("stderr") or ""))
+                if result is None:
+                    return 404, {"error": "unknown or unclaimed job"}
+            return 200, {"ok": True, "job_id": job_id,
+                         "exit_code": exit_code, "status": "done"}
+
+        if path == "/api/daemon/dispatch":
+            person_id = self._me_person_id(headers)
+            node_id = (body.get("node_id") or "").strip()
+            command = (body.get("command") or "").strip()
+            if not node_id or not command:
+                return 400, {"error": "node_id and command are required"}
+            try:
+                timeout_s = int(body.get("timeout_s") or 60)
+            except (TypeError, ValueError):
+                timeout_s = 60
+            with self.conn() as c:
+                node = db.get_daemon_node(c, node_id)
+                if not node or node.get("person_id") != person_id:
+                    return 404, {"error": "unknown node"}
+                if node.get("status") == "killed":
+                    return 410, {"error": "node has been killed"}
+                job = db.create_daemon_job(
+                    c, node_id=node_id, person_id=person_id, command=command,
+                    workspace=body.get("workspace") or node.get("workspace") or "",
+                    timeout_s=timeout_s)
+            return 200, {"ok": True, "job_id": job["id"],
+                         "node_id": node_id, "status": "queued"}
+
+        m = re.match(r"^/api/daemon/nodes/([^/]+)/kill$", path)
+        if m:
+            node_id = m.group(1)
+            person_id = self._me_person_id(headers)
+            with self.conn() as c:
+                node = db.get_daemon_node(c, node_id)
+                if not node or node.get("person_id") != person_id:
+                    if not self._is_admin_request(headers):
+                        return 404, {"error": "unknown node"}
+                db.kill_daemon_node(c, node_id)
+            return 200, {"ok": True, "node_id": node_id, "status": "killed"}
+
         m = re.match(r"^/api/agents/([^/]+)/steer$", path)
         if m:
             rid = m.group(1)

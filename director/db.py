@@ -363,9 +363,51 @@ def init_db(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA)
     _migrate_scope(conn)
     _migrate_v2(conn)
+    _migrate_daemon(conn)
     # Idempotent: fold any duplicate chat threads per (person_id, project_id)
     # into one canonical thread so history is never lost.
     consolidate_threads_per_user_project(conn)
+    conn.commit()
+
+
+def _migrate_daemon(conn: sqlite3.Connection) -> None:
+    """Add daemon tables if they don't exist yet (idempotent)."""
+    conn.executescript("""
+CREATE TABLE IF NOT EXISTS daemon_nodes (
+    id          TEXT PRIMARY KEY,
+    person_id   TEXT NOT NULL,
+    name        TEXT NOT NULL,
+    workspace   TEXT NOT NULL,
+    token_hash  TEXT NOT NULL,
+    status      TEXT DEFAULT 'online',
+    last_seen   TEXT,
+    created_at  TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS daemon_jobs (
+    id          TEXT PRIMARY KEY,
+    node_id     TEXT NOT NULL,
+    person_id   TEXT NOT NULL,
+    command     TEXT NOT NULL,
+    workspace   TEXT,
+    timeout_s   INTEGER DEFAULT 60,
+    status      TEXT DEFAULT 'queued',
+    exit_code   INTEGER,
+    stdout      TEXT,
+    stderr      TEXT,
+    created_at  TEXT NOT NULL,
+    claimed_at  TEXT,
+    finished_at TEXT
+);
+CREATE TABLE IF NOT EXISTS daemon_audit (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    event       TEXT NOT NULL,
+    node_id     TEXT,
+    job_id      TEXT,
+    person_id   TEXT,
+    detail      TEXT,
+    ts          TEXT NOT NULL
+);
+""")
     conn.commit()
 
 
@@ -1915,3 +1957,149 @@ def list_deploy_verifications(conn, *, train_id=None, limit=200) -> list[dict]:
             "SELECT * FROM deploy_verifications ORDER BY created_at DESC, rowid DESC "
             "LIMIT ?", (int(limit),)).fetchall()
     return [dict(r) for r in rows]
+
+
+# ---- daemon node / job DAOs -----------------------------------------------
+
+def _daemon_audit(conn, event: str, *, node_id=None, job_id=None,
+                  person_id=None, detail="") -> None:
+    conn.execute(
+        "INSERT INTO daemon_audit(event,node_id,job_id,person_id,detail,ts) "
+        "VALUES(?,?,?,?,?,?)",
+        (event, node_id, job_id, person_id, detail or "", now()))
+    conn.commit()
+
+
+def register_daemon_node(conn, *, person_id: str, name: str, workspace: str,
+                         token_hash: str) -> dict:
+    ts = now()
+    existing = conn.execute(
+        "SELECT id FROM daemon_nodes WHERE person_id=? AND name=?",
+        (person_id, name)).fetchone()
+    if existing:
+        node_id = existing["id"]
+        conn.execute(
+            "UPDATE daemon_nodes SET token_hash=?, workspace=?, status='online', "
+            "last_seen=?, created_at=? WHERE id=?",
+            (token_hash, workspace, ts, ts, node_id))
+    else:
+        node_id = gen_id("dn")
+        conn.execute(
+            "INSERT INTO daemon_nodes(id,person_id,name,workspace,token_hash,"
+            "status,last_seen,created_at) VALUES(?,?,?,?,?,?,?,?)",
+            (node_id, person_id, name, workspace, token_hash, "online", ts, ts))
+    conn.commit()
+    _daemon_audit(conn, "register", node_id=node_id, person_id=person_id)
+    row = conn.execute("SELECT * FROM daemon_nodes WHERE id=?",
+                       (node_id,)).fetchone()
+    return dict(row)
+
+
+def touch_daemon_node(conn, node_id: str) -> bool:
+    ts = now()
+    cur = conn.execute(
+        "UPDATE daemon_nodes SET last_seen=? WHERE id=? AND status != 'killed'",
+        (ts, node_id))
+    conn.commit()
+    return cur.rowcount > 0
+
+
+def kill_daemon_node(conn, node_id: str) -> bool:
+    cur = conn.execute(
+        "UPDATE daemon_nodes SET status='killed' WHERE id=?", (node_id,))
+    conn.commit()
+    _daemon_audit(conn, "kill", node_id=node_id)
+    return cur.rowcount > 0
+
+
+def get_daemon_node(conn, node_id: str, *, stale_ttl_s: int = 60) -> dict | None:
+    row = conn.execute("SELECT * FROM daemon_nodes WHERE id=?",
+                       (node_id,)).fetchone()
+    if not row:
+        return None
+    d = dict(row)
+    last = d.get("last_seen")
+    online = False
+    if last:
+        try:
+            ts = datetime.strptime(last, "%Y-%m-%dT%H:%M:%SZ").replace(
+                tzinfo=timezone.utc).timestamp()
+            online = (time.time() - ts) <= stale_ttl_s
+        except Exception:
+            pass
+    if d.get("status") not in ("online", "busy") or not online:
+        d["status"] = "offline" if d.get("status") != "killed" else "killed"
+    return d
+
+
+def list_daemon_nodes(conn, person_id: str, *, stale_ttl_s: int = 60) -> list[dict]:
+    rows = conn.execute(
+        "SELECT * FROM daemon_nodes WHERE person_id=? ORDER BY created_at DESC",
+        (person_id,)).fetchall()
+    result = []
+    for row in rows:
+        d = dict(row)
+        last = d.get("last_seen")
+        online = False
+        if last:
+            try:
+                ts = datetime.strptime(last, "%Y-%m-%dT%H:%M:%SZ").replace(
+                    tzinfo=timezone.utc).timestamp()
+                online = (time.time() - ts) <= stale_ttl_s
+            except Exception:
+                pass
+        if d.get("status") not in ("online", "busy") or not online:
+            d["status"] = "offline" if d.get("status") != "killed" else "killed"
+        result.append(d)
+    return result
+
+
+def create_daemon_job(conn, *, node_id: str, person_id: str, command: str,
+                      workspace: str = "", timeout_s: int = 60) -> dict:
+    jid = gen_id("dj")
+    ts = now()
+    conn.execute(
+        "INSERT INTO daemon_jobs(id,node_id,person_id,command,workspace,timeout_s,"
+        "status,created_at) VALUES(?,?,?,?,?,?,'queued',?)",
+        (jid, node_id, person_id, command, workspace or "", int(timeout_s), ts))
+    conn.commit()
+    _daemon_audit(conn, "dispatch", node_id=node_id, job_id=jid,
+                  person_id=person_id, detail=command[:200])
+    return dict(conn.execute("SELECT * FROM daemon_jobs WHERE id=?",
+                             (jid,)).fetchone())
+
+
+def claim_daemon_job(conn, *, node_id: str, person_id: str) -> dict | None:
+    row = conn.execute(
+        "SELECT * FROM daemon_jobs WHERE node_id=? AND person_id=? "
+        "AND status='queued' ORDER BY created_at ASC LIMIT 1",
+        (node_id, person_id)).fetchone()
+    if not row:
+        return None
+    conn.execute(
+        "UPDATE daemon_jobs SET status='claimed', claimed_at=? WHERE id=?",
+        (now(), row["id"]))
+    conn.commit()
+    _daemon_audit(conn, "poll", node_id=node_id, job_id=row["id"],
+                  person_id=person_id)
+    return dict(conn.execute("SELECT * FROM daemon_jobs WHERE id=?",
+                             (row["id"],)).fetchone())
+
+
+def finish_daemon_job(conn, *, job_id: str, node_id: str, person_id: str,
+                      exit_code: int, stdout: str, stderr: str) -> dict | None:
+    row = conn.execute(
+        "SELECT * FROM daemon_jobs WHERE id=? AND node_id=? AND person_id=? "
+        "AND status='claimed'",
+        (job_id, node_id, person_id)).fetchone()
+    if not row:
+        return None
+    conn.execute(
+        "UPDATE daemon_jobs SET status='done', exit_code=?, stdout=?, stderr=?, "
+        "finished_at=? WHERE id=?",
+        (int(exit_code), stdout or "", stderr or "", now(), job_id))
+    conn.commit()
+    _daemon_audit(conn, "result", node_id=node_id, job_id=job_id,
+                  person_id=person_id, detail=f"exit_code={exit_code}")
+    return dict(conn.execute("SELECT * FROM daemon_jobs WHERE id=?",
+                             (job_id,)).fetchone())
