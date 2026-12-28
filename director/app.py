@@ -2462,6 +2462,13 @@ class Harness:
                           if "project_id" in query_params else None)
                 return 200, mcp_hub.hub_summary(
                     c, self.access, self._principal, project_id=qp_pid)
+            if path == "/api/mcp/servers":
+                qp_pid = ((query_params.get("project_id") or "").strip()
+                          if "project_id" in query_params else None)
+                summary = mcp_hub.hub_summary(
+                    c, self.access, self._principal, project_id=qp_pid)
+                return 200, {"ok": True, "project_id": qp_pid or "",
+                             "servers": summary.get("servers", [])}
             if path == "/api/mcp/tools":
                 qp_pid = ((query_params.get("project_id") or "").strip()
                           if "project_id" in query_params else None)

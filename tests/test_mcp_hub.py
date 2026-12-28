@@ -528,6 +528,12 @@ class TestPolicyAndPlayground:
         assert s == 403 and body.get("code") in ("forbidden", "rbac_forbidden")
         assert body["capability"] == "mcp.server.manage"
 
+    def test_get_servers_endpoint_lists_servers(self, harness, stub_http):
+        srv = _register_stub(harness, stub_http)
+        s, body = harness.route("GET", "/api/mcp/servers", None)
+        assert s == 200 and body.get("ok")
+        assert any(x["id"] == srv["id"] for x in body["servers"])
+
     def test_project_scoped_server_hidden_from_other_project(self, harness, stub_http):
         srv = _register_stub(harness, stub_http, name="proj-srv",
                              scope="project", project_id="proj-a")

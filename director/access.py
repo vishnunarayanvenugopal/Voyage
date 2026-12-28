@@ -546,6 +546,7 @@ _PERMISSIONS: list[tuple[str, re.Pattern, Any]] = [
      ("mcp.server.manage", "governance.manage")),
     ("POST", _rx(r"^/api/mcp/tools/call$"), "mcp.use"),
     ("GET", _rx(r"^/api/mcp/audit$"), "mcp.use"),
+    ("GET", _rx(r"^/api/mcp/servers$"), ("mcp.use", "mcp.server.manage")),
     ("GET", _rx(r"^/api/mcp/servers/[^/]+/tools$"), "mcp.use"),
     ("POST", _rx(r"^/api/mcp/servers$"), "mcp.server.manage"),
     ("POST", _rx(r"^/api/mcp/servers/[^/]+/health$"), "mcp.server.manage"),
