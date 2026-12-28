@@ -16,7 +16,7 @@ import subprocess
 import sys
 
 CRED_REF_RE = re.compile(
-    r"^keychain://director/([^/\s]+)/([^/\s]+)/([^/\s]+)$")
+    r"^keychain://(?:voyage|director)/([^/\s]+)/([^/\s]+)/([^/\s]+)$")
 
 
 class CredError(Exception):
@@ -45,6 +45,11 @@ def parse_cred_ref(ref: str) -> tuple[str, str, str] | None:
 
 
 def _env_name(person: str, project: str, name: str) -> str:
+    norm = lambda s: re.sub(r"[^A-Za-z0-9]", "_", s).upper()
+    return f"VOYAGE_CRED_{norm(person)}_{norm(project)}_{norm(name)}"
+
+
+def _env_name_legacy(person: str, project: str, name: str) -> str:
     norm = lambda s: re.sub(r"[^A-Za-z0-9]", "_", s).upper()
     return f"DIRECTOR_CRED_{norm(person)}_{norm(project)}_{norm(name)}"
 
@@ -89,7 +94,37 @@ def resolve_cred(ref: str, *, person_id: str, project_id: str,
     val = _from_keychain(person, project, name)
     if val is None:
         env = os.environ if env is None else env
-        val = env.get(_env_name(person, project, name))
+        val = (env.get(_env_name(person, project, name))
+               or env.get(_env_name_legacy(person, project, name)))
+    if not val:
+        raise CredError(f"unresolved cred_ref (fail-closed): {ref}")
+    return SecretStr(val)
+
+
+def resolve_any_ref(ref: str, env: dict | None = None) -> SecretStr:
+    """Resolve a keychain:// reference without scope binding (MCP servers).
+
+    Accepts both keychain://voyage/... and legacy keychain://director/...
+    references, resolving via OS keychain or VOYAGE_CRED_ / DIRECTOR_CRED_
+    environment fallbacks. Fail-closed for unresolved references.
+    """
+    parsed = parse_cred_ref(ref)
+    if parsed is None:
+        raise CredError(f"malformed cred_ref: {ref!r}")
+    person, project, name = parsed
+    val = _from_keychain(person, project, name)
+    if val is None:
+        env = os.environ if env is None else env
+        norm = lambda s: re.sub(r"[^A-Za-z0-9]", "_", s).upper()
+        for key in (
+            f"VOYAGE_CRED_{norm(person)}_{norm(project)}_{norm(name)}",
+            f"DIRECTOR_CRED_{norm(person)}_{norm(project)}_{norm(name)}",
+            f"VOYAGE_CRED_{norm(name)}",
+            norm(name),
+        ):
+            if env.get(key):
+                val = env.get(key)
+                break
     if not val:
         raise CredError(f"unresolved cred_ref (fail-closed): {ref}")
     return SecretStr(val)

@@ -1,0 +1,30 @@
+template:
+  id: operations-sre
+  name: "Operations / SRE"
+  description: "Triage, mitigate, verify, and close out operational incidents and reliability work."
+  terminology:
+    workspace: "Service Area"
+    container: "Initiative"
+    item: "Action"
+    stage: "Phase"
+    artifact: "Record"
+    dispatch: "Assign"
+    approver: "Incident Approver"
+    member: "Responder"
+  stages:
+    - { id: triage,     name: "Triage",     gate_after: false, required_artifacts: [incident_brief] }
+    - { id: mitigate,   name: "Mitigate",   gate_after: false, required_artifacts: [mitigation_log] }
+    - { id: verify,     name: "Verify",     gate_after: true,  required_artifacts: [verification_report] }
+    - { id: postmortem, name: "Postmortem", gate_after: false, required_artifacts: [postmortem] }
+  resources:
+    - { kind: environment,    label: "Environment",     protected: [production, prod] }
+    - { kind: change_window,  label: "Change window",   protected: [freeze, blackout] }
+  artifacts:
+    - { id: incident_brief,      label: "Incident brief",      required_fields: [summary, impact] }
+    - { id: mitigation_log,      label: "Mitigation log",      required_fields: [actions, status] }
+    - { id: verification_report, label: "Verification report", required_fields: [checks, result] }
+    - { id: postmortem,          label: "Postmortem",          required_fields: [timeline, followups] }
+  default_policy: { max_turns: 8, max_retries: 2, max_budget_usd_per_task: 10.0, context_ceiling_tokens: 25000 }
+  labels:
+    board_title: "Initiatives Board"
+  enabled_panels: [agents, handoffs, assign, cost, memory, topology]

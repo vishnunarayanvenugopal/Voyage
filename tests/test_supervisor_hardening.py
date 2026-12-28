@@ -71,6 +71,37 @@ def test_orphan_reconciliation(harness):
     assert _run_row(harness, young_rid)["finished_at"] is None
 
 
+def test_orphan_reconciliation_closes_dangling_task(harness):
+    now = time.time()
+    tid = _task(harness, status="running", title="crashed worker")
+    rid = _run(harness, tid, started=_iso(now - 500), heartbeat=_iso(now - 490))
+    assert harness.monitor.reconcile_orphans(now_ts=now,
+                                             enforce_in_tests=True) == [rid]
+    task = _task_row(harness, tid)
+    assert task["status"] == "blocked"
+    assert task["handoff_id"]
+    assert "interrupted" in (task["whats_done"] or "").lower()
+    assert "retry/reroute" in (task["whats_next"] or "").lower()
+    # A task with a live handle is never closed.
+    live_tid = _task(harness, status="running", title="live worker")
+    live_rid = _run(harness, live_tid, started=_iso(now - 500),
+                    heartbeat=_iso(now - 490))
+    harness.live_runs[live_rid] = object()
+    assert harness.monitor.reconcile_orphans(now_ts=now,
+                                             enforce_in_tests=True) == []
+    assert _task_row(harness, live_tid)["status"] == "running"
+    # A task already dangling from an earlier reconcile is swept on boot too.
+    dangling_tid = _task(harness, status="running", title="already dangling")
+    _run(harness, dangling_tid, started=_iso(now - 500),
+         heartbeat=_iso(now - 490), finished=True, outcome="interrupted")
+    with harness.conn() as c:
+        c.execute("UPDATE tasks SET updated_at=? WHERE id=?",
+                  (_iso(now - 400), dangling_tid))
+        c.commit()
+    harness.monitor.reconcile_orphans(now_ts=now, enforce_in_tests=True)
+    assert _task_row(harness, dangling_tid)["status"] == "blocked"
+
+
 def test_host_load_circuit_breaker(harness, monkeypatch):
     monkeypatch.delenv("CAPTAIN_DISABLE_LIVE", raising=False)
     m = harness.monitor

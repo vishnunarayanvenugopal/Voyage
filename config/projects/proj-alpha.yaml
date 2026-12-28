@@ -1,5 +1,6 @@
 # L1 — Project rules (owner-mutable). Tightens L0 caps; adds repo/runners/tracks.
 project:
+  template: software-engineering
   id: proj-alpha
   name: "Project Alpha"
   owner: alice

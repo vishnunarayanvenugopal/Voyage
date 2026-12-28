@@ -67,11 +67,26 @@
   .rail{border-right:1px solid var(--border);background:var(--panel);
     display:none;flex-direction:column;min-height:0}
   .rail.open{display:flex}
+  /* ---- main workspace column: Work Tracks Board dock (top) + single chat ---- */
+  .work-main{display:flex;flex-direction:column;min-height:0;min-width:0;overflow:hidden}
+  .board-dock{flex:0 0 auto;display:flex;flex-direction:column;max-height:34vh;min-height:120px;
+    border-bottom:1px solid var(--border);background:var(--panel)}
+  .board-dock.collapsed{min-height:0;max-height:none}
+  .board-dock.collapsed .board-dock-body{display:none}
+  .board-dock-head{display:flex;align-items:center;gap:8px;flex:0 0 auto;padding:7px 14px;
+    border-bottom:1px solid var(--border);font-size:10.5px;text-transform:uppercase;
+    letter-spacing:.5px;color:var(--muted)}
+  .board-dock-head b{color:var(--text);font-size:11.5px;letter-spacing:.2px}
+  .board-dock-body{flex:1;min-height:0;overflow:auto;padding:10px 14px}
+  .work-main .chat{flex:1 1 auto;min-height:0}
   /* ---- topology hero at top ---- */
   .topo-hero{flex:0 0 auto;border-bottom:1px solid var(--border);background:var(--panel);
     padding:7px 14px 9px}
   .topo-hero-head{display:flex;align-items:center;gap:8px;font-size:10.5px;color:var(--muted);
     text-transform:uppercase;letter-spacing:.5px;margin-bottom:5px}
+  .topo-hero.collapsed{padding-bottom:7px}
+  .topo-hero.collapsed .topo-hero-head{margin-bottom:0}
+  .topo-hero.collapsed .topo-hero-body{display:none}
   .topo-hero-body{overflow:auto;max-height:175px;border:1px solid var(--border);border-radius:9px;
     background:var(--panel2)}
   .topo-hero-body svg.topo-canvas{display:block;width:100%;height:165px;border:0;background:transparent}
@@ -613,6 +628,7 @@
     *,*::before,*::after{animation-duration:.001ms!important;animation-iteration-count:1!important;transition-duration:.001ms!important;scroll-behavior:auto!important}
   }
 </style>
+<link rel="stylesheet" href="/assets/control_center.css">
 </head>
 <body>
 <header id="command-header">
@@ -632,14 +648,19 @@
   <button class="sm icon-btn" id="threads-toggle" title="Show/hide chat history" aria-label="Show/hide chat history">☰</button>
   <button class="sm icon-btn" id="theme" title="Toggle light / dark theme" aria-label="Toggle theme">◐ Theme</button>
   <button class="sm cmdk-btn" id="cmdk-btn" onclick="openPalette()" title="Quick command palette (⌘K)" aria-label="Open command palette">⌘K</button>
+  <button class="sm" id="cc-btn" onclick="openControlCenter('access')" title="Open Voyage Control Center" aria-label="Open Voyage Control Center">⚙ Control Center</button>
 </header>
+<div id="auth-banner" class="auth-banner" hidden role="status"></div>
 
-<!-- Topology hero pinned at top -->
+<!-- Topology hero pinned at top of the main workspace (visible on load) -->
 <section class="topo-hero" id="topology-hero" aria-label="Live topology">
   <div class="topo-hero-head">
     <span>Live Topology</span>
     <span class="topo-hero-stats" id="topology-hero-stats"></span>
     <span class="spacer" style="flex:1"></span>
+    <button class="sm" id="topo-tree-btn" onclick="heroTopoView('tree')" title="Hierarchy tree view">⬆ Tree</button>
+    <button class="sm" id="topo-star-btn" onclick="heroTopoView('star')" title="Star map view">✦ Star</button>
+    <button class="sm" id="topo-collapse-btn" onclick="toggleTopoHero()" title="Collapse / expand topology">▾ Collapse</button>
     <button class="sm" onclick="openTopologyTab()">Expand ↗</button>
   </div>
   <div class="topo-hero-body" id="topology-hero-body"><span class="muted">Loading topology…</span></div>
@@ -659,35 +680,47 @@
 </section>
 
 <div class="grid" id="grid">
-  <!-- threads rail (hidden by default) -->
+  <!-- threads rail (hidden by default: one canonical chat per user + project) -->
   <aside class="rail" id="threads-rail" hidden>
     <div class="top"><button class="primary sm" id="new-thread" style="width:100%">＋ New chat</button></div>
     <div class="list" id="threads"></div>
   </aside>
 
-  <!-- chat -->
-  <section class="chat">
-    <div class="stream" id="stream"></div>
-    <div class="composer">
-      <div class="crow">
-        <textarea id="intent" placeholder="Message VOYAGE — just say what you're working on… (Enter to send, Shift+Enter for newline)"></textarea>
-        <button class="primary sm" id="send">Send</button>
+  <!-- main workspace column: Work Tracks Board (top, enabled by default) + single chat -->
+  <div class="work-main" id="work-main">
+    <section class="board-dock" id="board-dock" aria-label="Work Tracks Board">
+      <div class="board-dock-head">
+        <b>▤ Work Tracks Board</b>
+        <span class="muted" id="board-dock-scope"></span>
+        <span class="spacer" style="flex:1"></span>
+        <button class="sm" id="board-dock-toggle" onclick="toggleBoardDock()" title="Collapse / expand Work Tracks Board">▾ Collapse</button>
       </div>
-      <div class="opts">
-        <select id="chat-mode" title="Execution mode">
-          <option value="live">Live</option>
-          <option value="shadow" selected>Shadow</option>
-          <option value="dry_run">Plan</option>
-        </select>
-      </div>
-    </div>
-  </section>
+      <div class="tabbody board-dock-body" id="tab-tracks"></div>
+    </section>
 
-  <!-- right sub-UI panel -->
+    <!-- single continuous chat for the selected project -->
+    <section class="chat">
+      <div class="stream" id="stream"></div>
+      <div class="composer">
+        <div class="crow">
+          <textarea id="intent" placeholder="Message VOYAGE — just say what you're working on… (Enter to send, Shift+Enter for newline)"></textarea>
+          <button class="primary sm" id="send">Send</button>
+        </div>
+        <div class="opts">
+          <select id="chat-mode" title="Execution mode">
+            <option value="live">Live</option>
+            <option value="shadow" selected>Shadow</option>
+            <option value="dry_run">Plan</option>
+          </select>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <!-- right sub-UI panel (secondary tabs) -->
   <aside class="side">
     <div class="tabs" role="tablist" aria-label="Control center panels">
-      <button data-tab="tracks" class="on" role="tab" aria-selected="true">Board</button>
-      <button data-tab="agents" role="tab" aria-selected="false">Agents</button>
+      <button data-tab="agents" class="on" role="tab" aria-selected="true">Agents</button>
       <button data-tab="handoffs" role="tab" aria-selected="false">Handoffs</button>
       <button data-tab="assign" role="tab" aria-selected="false">Assign</button>
       <button data-tab="cost" role="tab" aria-selected="false">Cost</button>
@@ -695,8 +728,7 @@
       <button data-tab="memory" role="tab" aria-selected="false">Memory</button>
       <button data-tab="topology" role="tab" aria-selected="false">Topology</button>
     </div>
-    <div class="tabbody" id="tab-tracks"></div>
-    <div class="tabbody" id="tab-agents" hidden></div>
+    <div class="tabbody" id="tab-agents"></div>
     <div class="tabbody" id="tab-handoffs" hidden></div>
     <div class="tabbody" id="tab-assign" hidden></div>
     <div class="tabbody" id="tab-cost" hidden></div>
@@ -752,13 +784,194 @@
     </div>
   </div>
 </div>
+<div class="modal cc-modal" id="cc-view" role="dialog" aria-modal="true" aria-label="Voyage Control Center">
+  <div class="cc-box">
+    <div class="cc-head">
+      <div class="cc-title"><span class="cc-orb" aria-hidden="true"></span> Voyage Control Center</div>
+      <div class="cc-tabs" role="tablist" aria-label="Control Center sections">
+        <button class="cc-tab on" data-cc-tab="access" role="tab" aria-selected="true" onclick="ccSwitchTab('access')">Access &amp; Capabilities</button>
+        <button class="cc-tab" data-cc-tab="mcp" role="tab" aria-selected="false" onclick="ccSwitchTab('mcp')">MCP Hub</button>
+        <button class="cc-tab" data-cc-tab="governance" role="tab" aria-selected="false" onclick="ccSwitchTab('governance')">Governance &amp; Rules</button>
+      </div>
+      <span class="spacer" style="flex:1"></span>
+      <button class="sm" id="cc-refresh" onclick="ccRefreshActive()" title="Refresh control center data">↻ Refresh</button>
+      <button class="sm" id="cc-close" onclick="closeControlCenter()" title="Close Control Center (Esc)">✕ Close</button>
+    </div>
+    <div class="cc-body">
+      <section class="cc-pane" id="cc-pane-access" data-cc-pane="access">
+        <div class="cc-identity" id="cc-access-identity"></div>
+        <div class="cc-grid">
+          <div class="cc-card">
+            <div class="cc-card-head"><b>People</b><span class="muted" id="cc-access-users-count"></span></div>
+            <div id="cc-access-users" class="cc-table-wrap"></div>
+          </div>
+          <div class="cc-card">
+            <div class="cc-card-head"><b>Roles &amp; Presets</b><span class="muted" id="cc-access-roles-count"></span></div>
+            <div id="cc-access-roles" class="cc-roles"></div>
+            <div id="cc-access-role-form" class="cc-form"></div>
+          </div>
+        </div>
+        <div class="cc-grid">
+          <div class="cc-card">
+            <div class="cc-card-head"><b>Per-project access</b></div>
+            <div id="cc-access-projects"></div>
+          </div>
+          <div class="cc-card">
+            <div class="cc-card-head"><b>API Tokens</b></div>
+            <div id="cc-access-tokens"></div>
+            <div id="cc-access-token-form" class="cc-form"></div>
+          </div>
+        </div>
+        <div class="cc-grid">
+          <div class="cc-card">
+            <div class="cc-card-head"><b>Daemon &amp; Runner permissions</b></div>
+            <div id="cc-access-daemon"></div>
+          </div>
+          <div class="cc-card">
+            <div class="cc-card-head"><b>Access Audit</b></div>
+            <div id="cc-access-audit" class="cc-table-wrap"></div>
+          </div>
+        </div>
+        <div class="cc-drawer" id="cc-access-user-drawer" hidden></div>
+      </section>
+      <section class="cc-pane" id="cc-pane-mcp" data-cc-pane="mcp" hidden>
+        <div class="cc-card">
+          <div class="cc-card-head">
+            <b>MCP Servers</b>
+            <span class="muted" id="cc-mcp-summary"></span>
+            <span style="flex:1"></span>
+            <button class="cc-btn primary" id="cc-mcp-add-btn" onclick="ccMcpToggleForm()">+ Add server</button>
+          </div>
+          <div id="cc-mcp-servers" class="cc-server-grid"></div>
+          <div id="cc-mcp-server-form" class="cc-form" hidden>
+            <div class="cc-form-row">
+              <input id="cc-mcp-name" type="text" placeholder="Server name">
+              <select id="cc-mcp-scope"><option value="global">Global</option><option value="project">Project</option></select>
+              <input id="cc-mcp-project" type="text" placeholder="Project id (if project scope)">
+              <select id="cc-mcp-transport"><option value="http">HTTP</option><option value="sse">SSE</option><option value="stdio">Stdio</option></select>
+            </div>
+            <div class="cc-form-row">
+              <input id="cc-mcp-endpoint" type="text" placeholder="Endpoint URL or command" style="flex:1;min-width:240px">
+              <input id="cc-mcp-auth-header" type="text" placeholder="Auth header (default Authorization)">
+              <input id="cc-mcp-cred-ref" type="text" placeholder="Credential ref (keychain://…)">
+            </div>
+            <div class="cc-form-row">
+              <textarea id="cc-mcp-args" rows="2" placeholder="Arguments (one per line, stdio only)" style="flex:1"></textarea>
+              <textarea id="cc-mcp-env" rows="2" placeholder="Env KEY=VALUE (one per line)" style="flex:1"></textarea>
+            </div>
+            <div class="cc-form-row">
+              <input id="cc-mcp-desc" type="text" placeholder="Description (optional)" style="flex:1">
+              <button class="cc-btn primary" id="cc-mcp-save" onclick="ccMcpSave()">Save &amp; probe</button>
+              <button class="cc-btn" onclick="ccMcpToggleForm(true)">Cancel</button>
+              <span id="cc-mcp-form-msg" class="cc-muted"></span>
+            </div>
+          </div>
+        </div>
+        <div class="cc-card">
+          <div class="cc-card-head"><b>Tool Catalog</b><span class="muted" id="cc-mcp-tools-count"></span></div>
+          <div id="cc-mcp-tools"></div>
+        </div>
+        <div class="cc-grid">
+          <div class="cc-card">
+            <div class="cc-card-head"><b>Read-Only Tool Playground</b></div>
+            <div id="cc-mcp-playground"></div>
+          </div>
+          <div class="cc-card">
+            <div class="cc-card-head">
+              <b>Live MCP Audit Feed</b>
+              <span class="cc-feed-chips">
+                <button class="cc-chip-btn on" data-cc-audit-filter="all" onclick="ccMcpSetFilter('all')">All</button>
+                <button class="cc-chip-btn" data-cc-audit-filter="inbound" onclick="ccMcpSetFilter('inbound')">Inbound</button>
+                <button class="cc-chip-btn" data-cc-audit-filter="outbound" onclick="ccMcpSetFilter('outbound')">Outbound</button>
+                <button class="cc-chip-btn" data-cc-audit-filter="denied" onclick="ccMcpSetFilter('denied')">Denied</button>
+              </span>
+            </div>
+            <div id="cc-mcp-audit" class="cc-table-wrap"></div>
+          </div>
+        </div>
+      </section>
+      <section class="cc-pane" id="cc-pane-governance" data-cc-pane="governance" hidden>
+        <div id="cc-gov-summary" class="cc-summary-strip"></div>
+        <div class="cc-card">
+          <div class="cc-card-head"><b>Workspace Template &amp; Rules</b><span class="muted" id="cc-gov-scope-label"></span></div>
+          <div id="cc-gov-templates"></div>
+        </div>
+        <div class="cc-card">
+          <div class="cc-card-head"><b>Approval Gates, Guardrails &amp; Escalations</b><span class="muted" id="cc-gov-rules-count"></span></div>
+          <div id="cc-gov-rules" class="cc-rules"></div>
+        </div>
+        <div class="cc-card">
+          <div class="cc-card-head"><b>Way-of-Working Guardrails</b></div>
+          <div id="cc-gov-wayofworking" class="cc-rules"></div>
+          <div id="cc-gov-paused" class="cc-paused"></div>
+          <div class="cc-grid">
+            <div id="cc-gov-metric" class="cc-subcard"></div>
+            <div id="cc-gov-author-hour" class="cc-subcard"></div>
+          </div>
+        </div>
+        <div class="cc-grid">
+          <div class="cc-card">
+            <div class="cc-card-head"><b>Gate Approval Queue</b><span class="muted" id="cc-gov-approvals-count"></span></div>
+            <div id="cc-gov-approvals"></div>
+          </div>
+          <div class="cc-card">
+            <div class="cc-card-head">
+              <b>Blocked / Triggered Audit Log</b>
+              <span class="cc-feed-chips">
+                <button class="cc-chip-btn on" data-cc-gov-filter="all" onclick="ccGovSetFilter('all')">All</button>
+                <button class="cc-chip-btn" data-cc-gov-filter="blocked" onclick="ccGovSetFilter('blocked')">Blocked</button>
+                <button class="cc-chip-btn" data-cc-gov-filter="gated" onclick="ccGovSetFilter('gated')">Gated</button>
+                <button class="cc-chip-btn" data-cc-gov-filter="warned" onclick="ccGovSetFilter('warned')">Warnings</button>
+              </span>
+            </div>
+            <div class="cc-form-row"><select id="cc-gov-rule-filter" class="cc-mini-select" onchange="ccGovSetRuleFilter(this.value)"><option value="">All rules</option></select></div>
+            <div id="cc-gov-events" class="cc-table-wrap"></div>
+          </div>
+        </div>
+      </section>
+    </div>
+  </div>
+</div>
 <div class="toast" id="toast"></div>
 <div id="lane-detail-panel" class="lane-detail-panel" hidden></div>
 
 <script>
 const $ = s => document.querySelector(s);
-const api = async (m,p,b) => (await fetch(p,{method:m,headers:{'Content-Type':'application/json'},
-  body:b?JSON.stringify(b):undefined})).json();
+let ME_CAPS={capabilities_global:[],capabilities_by_project:{},user:{},auth_mode:'local',roles_global:[],memberships:[],tokens:[]};
+function _capMatch(pattern,cap){
+  if(!pattern||!cap)return false;
+  if(pattern==='*'||pattern===cap)return true;
+  if(pattern.endsWith('*'))return cap.startsWith(pattern.slice(0,-1));
+  return false;
+}
+function can(cap,projectId){
+  if(!cap)return false;
+  const all=[...(ME_CAPS.capabilities_global||[])];
+  if(projectId&&ME_CAPS.capabilities_by_project&&ME_CAPS.capabilities_by_project[projectId]){
+    all.push(...ME_CAPS.capabilities_by_project[projectId]);
+  }
+  return all.some(p=>_capMatch(p,cap));
+}
+function showAuthBanner(d){
+  const b=$('#auth-banner');
+  if(!b)return;
+  b.textContent='Sign in required'+(d&&d.code?' · '+d.code:'');
+  b.hidden=false;
+}
+function showForbiddenToast(d){
+  const msg='Access restricted'+(d&&d.capability?' · requires '+d.capability:(d&&d.code?' · '+d.code:''));
+  try{toast(msg);}catch(_){}
+}
+const api = async (m,p,b) => {
+  const res = await fetch(p,{method:m,headers:{'Content-Type':'application/json'},
+    body:b?JSON.stringify(b):undefined});
+  let data;
+  try{ data = await res.json(); }catch(_){ data = {ok:false,error:'invalid response'}; }
+  if(data && typeof data==='object'){ try{ data._status=res.status; }catch(_){} }
+  if(res.status===401 && typeof showAuthBanner==='function') showAuthBanner(data);
+  if(res.status===403 && typeof showForbiddenToast==='function') showForbiddenToast(data);
+  return data;
+};
 const esc = s => String(s==null?'':s).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
 const escAttr = s => String(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const usd = n => '$'+(Number(n||0)).toFixed(2);
@@ -1144,12 +1357,23 @@ async function loadConfig(){
 }
 
 // ---- derive authenticated user; no switcher exposed ----
+async function loadMeCaps(){
+  try{
+    const r=await api('GET','/api/me/capabilities');
+    if(r&&r.ok!==false){
+      ME_CAPS=r;
+      try{window.ME_CAPS=ME_CAPS;}catch(_){}
+    }
+  }catch(e){}
+  return ME_CAPS;
+}
 async function loadMe(){
   try{
     const r=await api('GET','/api/me');
     ME=r;
     SEL_MEMBER=r.person_id||null;
   }catch(e){}
+  try{ await loadMeCaps(); }catch(e){}
 }
 
 async function loadMembers(){
@@ -1213,7 +1437,7 @@ function cardHtml(c){
 window.submitDecision=async(topic,decision,track_id,btn)=>{
   const actor=(ME&&ME.person_id)||null;
   btn.disabled=true;
-  const r=await api('POST','/api/decisions',{topic,decision,track_id:track_id||null,actor});
+  const r=await api('POST','/api/decisions',{topic,decision,track_id:track_id||null,actor,project_id:SEL_PROJECT||undefined});
   if(r.ok){toast('Decision recorded: '+decision);btn.closest('.dcard').style.opacity='.5';}
   else toast('⛔ '+(r.error||'Failed'));
 };
@@ -1222,7 +1446,7 @@ window.pickChip=async(el,topic,option,track_id,evt)=>{
   el.closest('.dcard').querySelectorAll('.sel-chip').forEach(c=>c.classList.remove('picked'));
   el.classList.add('picked');
   const actor=(ME&&ME.person_id)||null;
-  const r=await api('POST','/api/decisions',{topic,decision:option,track_id:track_id||null,actor});
+  const r=await api('POST','/api/decisions',{topic,decision:option,track_id:track_id||null,actor,project_id:SEL_PROJECT||undefined});
   if(r.ok)toast('Selected: '+option);
   else toast('⛔ '+(r.error||'Failed'));
 };
@@ -1260,12 +1484,20 @@ async function openThread(id){CURRENT=id;_saveThreadId(id);await loadThreads();
   const url=actor?`/api/threads/${id}/messages?actor=${encodeURIComponent(actor)}`:`/api/threads/${id}/messages`;
   const r=await api('GET',url);renderStream((r&&r.messages)||[]);}
 async function restoreThread(){
-  let threads=[];
-  try{threads=await loadThreads();}catch(e){threads=[];}
-  const saved=_savedThreadId();
-  const pick=(saved&&threads.some(t=>t.id===saved))?saved:(threads.length?threads[0].id:null);
-  if(pick){await openThread(pick);}
-  else{CURRENT=null;renderStream([]);}
+  const actor=ME&&ME.person_id;
+  // One canonical continuous chat per (actor, project): resolve/create it first.
+  let tid=null;
+  try{
+    const r=await api('POST','/api/threads',{actor:actor||undefined,project_id:SEL_PROJECT||undefined});
+    tid=(r&&r.thread_id)||null;
+  }catch(e){}
+  if(!tid){
+    let threads=[];
+    try{threads=await loadThreads();}catch(e){threads=[];}
+    tid=threads.length?threads[0].id:null;
+  }
+  if(tid){CURRENT=tid;_saveThreadId(tid);await openThread(tid);}
+  else{CURRENT=null;_saveThreadId(null);renderStream([]);}
 }
 
 const chatMode=()=>($('#chat-mode')?$('#chat-mode').value:'shadow');
@@ -1310,7 +1542,8 @@ window.autoDispatch=async(tid,sid,runner)=>{
   const {messages}=await api('GET',`/api/threads/${CURRENT}/messages`);
   const intent=[...messages].reverse().find(m=>m.role==='user');
   const d=await api('POST','/api/dispatch',{intent:intent?intent.content:'',track_id:tid,
-    sub_track_id:sid||null,runner,thread_id:CURRENT,mode:chatMode()});
+    sub_track_id:sid||null,runner,thread_id:CURRENT,mode:chatMode(),
+    project_id:SEL_PROJECT||undefined,actor:ME&&ME.person_id||undefined});
   if(d.blocked)toast('Blocked: '+d.reason);
   else if(d.requires_gate)toast('Gate required');
   else if(d.async_bg)toast('Running '+d.task_id+' ('+d.mode+')');
@@ -1419,9 +1652,13 @@ async function loadTracksTab(){
   const [{tracks},{locks},{tasks}]=await Promise.all([
     api('GET',scopedUrl('/api/tracks')),api('GET',scopedUrl('/api/team/locks')),api('GET',scopedUrl('/api/tasks'))]);
   BOARD=tracks; LOCKS=locks||[]; TASKS=tasks||[];
+  const scopeLbl=$('#board-dock-scope');
+  if(scopeLbl)scopeLbl.textContent=`· ${SEL_PROJECT?projectName(SEL_PROJECT):'All Projects'} · ${BOARD.length} track${BOARD.length===1?'':'s'}`;
   const taskTrack={}; TASKS.forEach(t=>{if(t.id)taskTrack[t.id]=t.track_id;});
-  const selIds=SEL_MEMBER?memberTrackIds(SEL_MEMBER,taskTrack):null;
-  const shown=BOARD.filter(t=>!selIds||selIds.has(t.id));
+  // Only narrow to a crew member's affinities when that member actually exists.
+  const selMember=MEMBERS.find(m=>m.person_id===SEL_MEMBER)||null;
+  const selIds=selMember?memberTrackIds(SEL_MEMBER,taskTrack):null;
+  const shown=(selIds&&selIds.size)?BOARD.filter(t=>selIds.has(t.id)):BOARD;
   const boundKeys=new Set();
   shown.forEach(t=>locksForTrack(t,taskTrack).forEach(l=>boundKeys.add(l.resource_key)));
   const unbound=LOCKS.filter(l=>!boundKeys.has(l.resource_key));
@@ -2478,14 +2715,14 @@ async function loadMemoryTab(){
     const r=await api('GET',scopedUrl('/api/memory?limit=20'));
     if(r&&r.ok!==false&&!r.error){mem=r;memLive=true;}
   }catch(_){memLive=false;}
-  try{const d=await api('GET','/api/decisions');decisions=(d&&d.decisions)||[];}catch(_){}
+  try{const d=await api('GET',scopedUrl('/api/decisions'));decisions=(d&&d.decisions)||[];}catch(_){}
   renderMemoryTab(mem,memLive,decisions);
 }
 window.loadMemoryTab=loadMemoryTab;
 async function _saveDirection(topic,decision){
   topic=String(topic||'').trim();decision=String(decision||'').trim();
   if(!topic||!decision){toast('Topic and direction are required');return false;}
-  const r=await api('POST','/api/decisions',{topic,decision,actor:(ME&&ME.person_id)||null});
+  const r=await api('POST','/api/decisions',{topic,decision,actor:(ME&&ME.person_id)||null,project_id:SEL_PROJECT||undefined});
   if(r&&r.ok){toast('Direction saved');return true;}
   toast('⛔ '+((r&&r.error)||'Could not save direction'));return false;
 }
@@ -2647,7 +2884,18 @@ let TOPO_DATA=null;
 let TOPO_SEL=null;
 const IS_TOPO_PAGE=window.location.pathname==='/topology'||new URLSearchParams(window.location.search).get('view')==='topology';
 
-// Page-mode setup: run immediately before any async work
+// Compact collapse / expand for the top topology hero (always visible on load).
+window.toggleTopoHero=force=>{
+  const hero=document.getElementById('topology-hero');
+  if(!hero)return;
+  const collapsed=(typeof force==='boolean')?force:!hero.classList.contains('collapsed');
+  hero.classList.toggle('collapsed',collapsed);
+  const b=document.getElementById('topo-collapse-btn');
+  if(b)b.textContent=collapsed?'▸ Expand':'▾ Collapse';
+};
+
+// Topology hero setup: visible at the TOP of the main workspace on load;
+// dedicated /topology page keeps its own full-screen mode.
 (()=>{
   if(IS_TOPO_PAGE){
     document.body.classList.add('topo-page');
@@ -2662,11 +2910,8 @@ const IS_TOPO_PAGE=window.location.pathname==='/topology'||new URLSearchParams(w
     // Hide the topology-page-btn since we're already on the topology page
     const btn=document.getElementById('topology-page-btn');
     if(btn)btn.style.display='none';
-  } else {
-    // Hide topology-hero on main board to save vertical space
-    const hero=document.getElementById('topology-hero');
-    if(hero)hero.style.display='none';
   }
+  // Main workspace: topology hero stays visible at the top on every page load.
 })();
 
 window.heroTopoView=v=>{TOPO_VIEW=v;TOPO_SEL=null;loadTopologyHero();};
@@ -2682,6 +2927,9 @@ async function loadTopologyHero(){
     TOPO_DATA=data;
     const nsz=nodes.length,esz=edges.length;
     if(stats)stats.textContent=`${nsz} nodes · ${esz} edges`;
+    const tb=$('#topo-tree-btn'), sb=$('#topo-star-btn');
+    if(tb)tb.classList.toggle('primary',TOPO_VIEW==='tree');
+    if(sb)sb.classList.toggle('primary',TOPO_VIEW==='star');
     // Update topology-page-btn label on main board
     const btn=$('#topology-page-btn');
     if(btn&&!IS_TOPO_PAGE)btn.textContent=`Live Topology · ${nsz}n · ${esz}e`;
@@ -2690,7 +2938,8 @@ async function loadTopologyHero(){
       const panelHtml=TOPO_SEL?buildNodePanel(nodes,edges):'<div class="topo-node-panel muted" style="font-size:11.5px">Click a node to inspect.</div>';
       body.innerHTML=svgHtml+panelHtml;
     }else{
-      body.innerHTML=buildTreeSVG(nodes,edges,true);
+      const svgHtml=(TOPO_VIEW==='star')?buildStarSVG(nodes,edges,true):buildTreeSVG(nodes,edges,true);
+      body.innerHTML=svgHtml;
     }
   }catch(e){
     if(body)body.innerHTML='<span class="muted" style="padding:8px;display:block">Topology unavailable.</span>';
@@ -2925,6 +3174,12 @@ $('#threads-toggle').onclick=()=>{
   rail.hidden=!open;
   if(grid)grid.classList.toggle('with-rail',open);
 };
+window.toggleBoardDock=()=>{
+  const d=$('#board-dock');if(!d)return;
+  const collapsed=d.classList.toggle('collapsed');
+  const b=$('#board-dock-toggle');
+  if(b)b.textContent=collapsed?'▸ Expand':'▾ Collapse';
+};
 function toggleTheme(){
   const h=document.documentElement;
   const t=h.dataset.theme==='dark'?'light':'dark';
@@ -2944,7 +3199,12 @@ function switchTab(name){
     x.classList.toggle('on',on);
     x.setAttribute('aria-selected',String(on));
   });
-  for(const t of TAB_NAMES){const el=$('#tab-'+t);if(el)el.hidden=(t!==name);}
+  for(const t of TAB_NAMES){
+    const el=$('#tab-'+t);if(!el)continue;
+    if(t==='tracks'){el.hidden=false;continue;} // Work Tracks Board dock stays visible by default
+    el.hidden=(t!==name);
+  }
+  if(name==='tracks'){const d=$('#board-dock');if(d)d.classList.remove('collapsed');}
   if(name==='topology')loadTopologyTab();
   else if(name==='train')loadTrainTab();
   else if(name==='memory')loadMemoryTab();
@@ -3048,5 +3308,6 @@ const _dirEl=$('#direction-modal');if(_dirEl)_dirEl.addEventListener('click',e=>
   setInterval(()=>{const t=$('#tab-memory');if(t&&!t.hidden)loadMemoryTab();}, 12000);
 })();
 </script>
+<script src="/assets/control_center.js"></script>
 </body>
 </html>

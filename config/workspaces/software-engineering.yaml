@@ -1,0 +1,31 @@
+template:
+  id: software-engineering
+  name: "Software Engineering"
+  description: "Plan, implement, verify, and release code changes."
+  terminology:
+    workspace: "Project"
+    container: "Track"
+    item: "Task"
+    stage: "Stage"
+    artifact: "Deliverable"
+    dispatch: "Dispatch"
+    approver: "Approver"
+    member: "Member"
+  stages:
+    - { id: plan,      name: "Plan",      gate_after: false, required_artifacts: [plan] }
+    - { id: implement, name: "Implement", gate_after: false, required_artifacts: [change_set] }
+    - { id: verify,    name: "Verify",    gate_after: true,  required_artifacts: [verification_report] }
+    - { id: release,   name: "Release",   gate_after: true,  required_artifacts: [release_note] }
+  resources:
+    - { kind: branch,      label: "Branch",      protected: [main, master, production, prod], allowed: [develop, dev, staging] }
+    - { kind: environment, label: "Environment", protected: [production, prod] }
+  artifacts:
+    - { id: plan,                label: "Plan",                required_fields: [summary, steps] }
+    - { id: change_set,          label: "Change set",          required_fields: [summary, files] }
+    - { id: verification_report, label: "Verification report", required_fields: [checks, result] }
+    - { id: release_note,        label: "Release note",        required_fields: [summary] }
+  default_policy: { max_turns: 8, max_retries: 2, max_budget_usd_per_task: 10.0, context_ceiling_tokens: 25000 }
+  labels:
+    board_title: "Work Tracks Board"
+    right_tabs: { train: "Release Train" }
+  enabled_panels: [agents, handoffs, assign, cost, train, memory, topology]

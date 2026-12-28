@@ -14,8 +14,9 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import assign, context_rag, db, monitor, notify, telemetry, train
-from .config import discover_projects, load_config, load_scoped_config
+from . import access as access_mod
+from . import assign, context_rag, db, governance, mcp_hub, monitor, notify, telemetry, train, workspaces
+from .config import config_dir, discover_projects, load_config, load_scoped_config
 from .locks import LockManager, parse_resource
 from .policy import PolicyGate
 from .runners import Handoff, RunHandle, RunnerRegistry, _resolve_model
@@ -233,16 +234,32 @@ class Harness:
             self.config = load_scoped_config(person_id, project_id, home=home)
         else:
             self.config = load_config(config_path)
+        if not (self.config.get("tracks") or []):
+            try:
+                _tpl = workspaces.resolve_project_template(
+                    self.config.get("project") or {}, self.config)
+                self.config["tracks"] = workspaces.seed_default_tracks(
+                    _tpl, self.project_id or "")
+            except Exception:
+                pass
         self.db_path = str(db_path or db.db_path())
+        self.governance = governance.GovernanceEngine(
+            conn_source=self.conn, config_dir=config_dir())
         self.policy = PolicyGate(self.config["policy"],
-                                 person_id=person_id, project_id=project_id)
+                                 person_id=person_id, project_id=project_id,
+                                 engine=self.governance)
         self.registry = RunnerRegistry(self.config["runners"], policy_gate=self.policy)
         self.live_runs: dict[str, RunHandle] = {}
         self.bg_threads: dict[str, threading.Thread] = {}
         self.monitor = monitor.AgentMonitor(self, self.config.get("monitor") or {})
+        self._principal_local = threading.local()
+        self.access = access_mod.AccessControl(
+            self.conn, default_user=self.person_id,
+            legacy_admin_check=self._is_admin_request)
         if seed:
             with self.conn() as c:
                 db.init_db(c)
+                self.access.seed_builtin_roles(c)
                 db.seed_tracks(c, self.config["tracks"],
                                person_id=person_id, project_id=project_id)
                 db.seed_members(c, self.config.get("members", []))
@@ -262,6 +279,14 @@ class Harness:
 
     def conn(self):
         return db.connect(self.db_path)
+
+    @property
+    def _principal(self):
+        return getattr(self._principal_local, "principal", None)
+
+    @_principal.setter
+    def _principal(self, value):
+        self._principal_local.principal = value
 
     # ---- team collaboration helpers -----------------------------------
     def _lock_manager(self, conn) -> LockManager:
@@ -318,26 +343,57 @@ class Harness:
             keys.append(f"env_roll:{ns}")
         return keys
 
-    def _wip_cap_blocked(self, c, actor, project_id=None) -> dict | None:
-        """Global + per-member WIP caps from config.team (0 = unlimited)."""
-        team = self.config.get("team") or {}
-        tpol = team.get("policy") or {}
-        mon = self.config.get("monitor") or {}
+    # ---- governance + workspace template helpers ----------------------
+    def _resolve_template(self, c, project_id: str | None) -> dict:
+        templates = workspaces.load_templates(config_dir())
+        pid = project_id or ""
+        override = None
         try:
-            max_total = int(team.get("max_total_active_runs")
-                            or tpol.get("max_total_active_runs")
-                            or mon.get("max_total_active_runs") or 0)
-            max_member = int(team.get("max_active_runs_per_member")
-                             or tpol.get("max_active_runs_per_member")
-                             or mon.get("max_active_runs_per_member") or 0)
-        except (TypeError, ValueError):
-            return None
-        if max_total <= 0 and max_member <= 0:
-            return None
+            if c is not None and pid:
+                override = governance.get_project_template_override(c, pid)
+        except Exception:
+            override = None
+        project_cfg: dict = {"id": pid}
+        if override:
+            project_cfg["template"] = override
+        else:
+            for entry in (self.config.get("projects") or []):
+                if isinstance(entry, dict) and entry.get("id") == pid \
+                        and entry.get("template"):
+                    project_cfg["template"] = entry["template"]
+                    break
+            if not project_cfg.get("template"):
+                try:
+                    for p in self._list_projects():
+                        if p.get("id") == pid and p.get("template"):
+                            project_cfg["template"] = p.get("template")
+                            break
+                except Exception:
+                    pass
+        return workspaces.resolve_project_template(project_cfg, self.config,
+                                                   templates)
+
+    def _template_info(self, c, project_id: str | None,
+                       project: dict | None = None) -> dict:
+        tpl = self._resolve_template(c, project_id)
+        term = workspaces.terminology(tpl)
+        specs = workspaces.resource_specs(tpl)
+        return {
+            "template": tpl.get("id") or workspaces.DEFAULT_TEMPLATE_ID,
+            "template_name": tpl.get("name") or tpl.get("id"),
+            "terminology": term,
+            "stages": tpl.get("stages") or [],
+            "artifacts": tpl.get("artifacts") or [],
+            "resources": specs,
+            "enabled_panels": tpl.get("enabled_panels") or [],
+            "labels": tpl.get("labels") or {},
+        }
+
+    def _active_wip_counts(self, c) -> tuple[int, dict[str, int]]:
         rows = c.execute(
             "SELECT person_id, task_id FROM agent_runs "
             "WHERE finished_at IS NULL").fetchall()
-        wip = []
+        wip: list[str | None] = []
         run_task_ids = set()
         for r in rows:
             pid = r["person_id"]
@@ -348,33 +404,202 @@ class Harness:
                 t = db.get_task(c, tid)
                 pid = (t or {}).get("person_id")
             wip.append(pid)
-        # Also count active tasks that do not have a telemetry run row yet.
         for t in c.execute(
                 "SELECT id, person_id FROM tasks "
                 "WHERE status IN ('running','pending')").fetchall():
             if t["id"] in run_task_ids:
                 continue
             wip.append(t["person_id"])
-        total = len(wip)
+        per_member: dict[str, int] = {}
+        for pid in wip:
+            if pid:
+                per_member[pid] = per_member.get(pid, 0) + 1
+        return len(wip), per_member
+
+    def _active_track_count(self, c) -> int:
+        tracks: set[str] = set()
+        try:
+            for row in c.execute(
+                    "SELECT DISTINCT track_id FROM tasks "
+                    "WHERE status IN ('running','pending') "
+                    "AND track_id IS NOT NULL AND track_id != ''").fetchall():
+                tracks.add(row["track_id"])
+            for row in c.execute(
+                    "SELECT DISTINCT track_id FROM agent_runs "
+                    "WHERE finished_at IS NULL AND track_id IS NOT NULL "
+                    "AND track_id != ''").fetchall():
+                tracks.add(row["track_id"])
+        except Exception:
+            pass
+        return len(tracks)
+
+    def _governance_dispatch_eval(self, c, *, eff_pid, branch="", namespace="",
+                                  resources=None, est_tokens=0, est_cost=0.0,
+                                  actor=None, approved=False, spec_brief=None,
+                                  build_kind=None, subject_id=None) -> dict:
+        try:
+            tpl = self._resolve_template(c, eff_pid)
+        except Exception:
+            tpl = None
+        proj_spend = 0.0
+        ws_spend = 0.0
+        try:
+            proj_spend = float(db.cost_rollup(c, project_id=eff_pid or None)
+                               .get("total_usd") or 0.0)
+            ws_spend = float(db.cost_rollup(c).get("total_usd") or 0.0)
+        except Exception:
+            pass
+        ctx = {
+            "branch": branch or "",
+            "namespace": namespace or "",
+            "resources": resources if isinstance(resources, dict) else {},
+            "template": tpl,
+            "est_tokens": int(est_tokens or 0),
+            "tokens": int(est_tokens or 0),
+            "est_cost": float(est_cost or 0.0),
+            "project_spend": proj_spend,
+            "workspace_spend": ws_spend,
+            "active_tracks": self._active_track_count(c),
+            "approved": bool(approved),
+            "spec_brief": spec_brief,
+            "build_kind": build_kind,
+        }
+        return self.governance.evaluate(
+            "dispatch", ctx, project_id=eff_pid or "", conn=c, actor=actor,
+            subject_id=subject_id, log=True)
+
+    @staticmethod
+    def _gov_blocked_response(gov: dict) -> dict:
+        primary = (gov or {}).get("primary") or {}
+        return {
+            "ok": False, "blocked": True, "code": "governance_blocked",
+            "rule_id": primary.get("rule_id"),
+            "reason": primary.get("reason") or "blocked by governance policy",
+            "decisions": (gov or {}).get("decisions") or [],
+            "warnings": (gov or {}).get("warnings") or [],
+        }
+
+    def _required_gate_approval_info(self, c, eff_pid, *, protected: bool,
+                                     rule_id: str | None = "gate.protected_resource"):
+        rule = self.governance.get_effective_rule(
+            "gate.protected_resource", conn=c, project_id=eff_pid or "")
+        required_cap = "gate.approve.protected" if protected else "gate.approve"
+        if rule:
+            params = rule.get("params") or {}
+            if rule.get("mode") == "enforce":
+                required_cap = params.get("required_capability") or required_cap
+            else:
+                required_cap = "gate.approve"
+        sla_rule = rule.get("sla") if rule else None
+        minutes = 240
+        if isinstance(sla_rule, dict) and sla_rule.get("minutes"):
+            minutes = int(sla_rule.get("minutes") or 240)
+        return required_cap, min(max(minutes, 1), 100000)
+
+    def _create_gate_approval(self, c, *, task_id, goal_id=None,
+                              project_id=None, actor=None, summary="",
+                              gate_kind="", branch="", namespace="",
+                              resources=None, gov=None):
+        eff_pid = project_id or self.project_id or ""
+        protected = bool(
+            gate_kind in ("main_gate", "protected_ns")
+            or (gov and any(
+                d.get("rule_id") == "gate.protected_resource"
+                and d.get("outcome") == "gated"
+                for d in (gov.get("decisions") or []))))
+        rule_id = "gate.protected_resource" if protected else None
+        required_cap, sla_minutes = self._required_gate_approval_info(
+            c, eff_pid, protected=protected, rule_id=rule_id)
+        kind = "protected_resource" if protected else "policy_gate"
+        try:
+            return governance.record_gate_approval(
+                c, kind=kind, rule_id=rule_id, task_id=task_id,
+                goal_id=goal_id, project_id=eff_pid,
+                requested_by=actor or "", required_capability=required_cap,
+                summary=summary or "", sla_minutes=sla_minutes,
+                payload={"branch": branch or "", "namespace": namespace or "",
+                         "resources": resources if isinstance(resources, dict) else {},
+                         "gate_kind": gate_kind or ""})
+        except Exception:
+            return None
+
+    def _wip_cap_blocked(self, c, actor, project_id=None) -> dict | None:
+        """Global + per-member WIP caps (governance rule + config.team fallback)."""
+        team = self.config.get("team") or {}
+        tpol = team.get("policy") or {}
+        mon = self.config.get("monitor") or {}
+        rule = self.governance.get_effective_rule(
+            "guardrail.wip_limit", conn=c, project_id=project_id or "")
+        mode = (rule or {}).get("mode", "enforce")
+        if mode == "off":
+            return None
+        params = (rule or {}).get("params") or {}
+        try:
+            cfg_total = int(team.get("max_total_active_runs")
+                            or tpol.get("max_total_active_runs")
+                            or mon.get("max_total_active_runs") or 0)
+            cfg_member = int(team.get("max_active_runs_per_member")
+                             or tpol.get("max_active_runs_per_member")
+                             or mon.get("max_active_runs_per_member") or 0)
+        except (TypeError, ValueError):
+            cfg_total, cfg_member = 0, 0
+        try:
+            rule_total = int(params.get("max_total_active_runs") or 0)
+            rule_member = int(params.get("max_active_runs_per_member") or 0)
+        except (TypeError, ValueError):
+            rule_total, rule_member = 0, 0
+        max_total = rule_total if rule_total > 0 else cfg_total
+        max_member = rule_member if rule_member > 0 else cfg_member
+        if max_total <= 0 and max_member <= 0:
+            return None
+        total, per_member = self._active_wip_counts(c)
+        blocked = None
         if max_total > 0 and total >= max_total:
-            return {
-                "ok": False, "blocked": True, "code": "wip_cap",
+            blocked = {
+                "ok": False, "blocked": True,
+                "code": "wip_limit" if rule_total > 0 else "wip_cap",
+                "rule_id": "guardrail.wip_limit",
                 "reason": (f"global WIP cap reached: {total}/{max_total} "
                            f"active runs"),
                 "limit": "max_total_active_runs", "active": total,
                 "cap": max_total,
             }
-        if max_member > 0 and actor:
-            member = sum(1 for pid in wip if pid == actor)
+        elif max_member > 0 and actor:
+            member = per_member.get(actor, 0)
             if member >= max_member:
-                return {
-                    "ok": False, "blocked": True, "code": "wip_cap",
+                blocked = {
+                    "ok": False, "blocked": True,
+                    "code": "wip_limit" if rule_member > 0 else "wip_cap",
+                    "rule_id": "guardrail.wip_limit",
                     "reason": (f"member WIP cap reached for {actor}: "
                                f"{member}/{max_member} active runs"),
                     "limit": "max_active_runs_per_member",
                     "active": member, "cap": max_member,
                 }
-        return None
+        if not blocked:
+            return None
+        if mode == "advisory":
+            try:
+                self.governance.evaluate(
+                    "dispatch",
+                    {"active_total": total, "active_member": per_member.get(actor or "", 0),
+                     "config_max_total": max_total, "config_max_member": max_member},
+                    project_id=project_id or "", conn=c, actor=actor, log=True)
+            except Exception:
+                pass
+            return None
+        try:
+            c.execute(
+                "INSERT INTO governance_events "
+                "(ts, rule_id, category, mode, outcome, subject_type, subject_id, "
+                "project_id, actor, detail) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (db.now(), "guardrail.wip_limit", "guardrail", "enforce",
+                 "blocked", "dispatch", None, project_id or "", actor,
+                 blocked["reason"]))
+            c.commit()
+        except Exception:
+            pass
+        return blocked
 
     def _write_task_memory(self, c, *, task_id, run_id=None, track_id=None,
                            title="", summary="", whats_done="", whats_next="",
@@ -608,7 +833,8 @@ class Harness:
                  model_alias=None, approval_reason="", async_bg=False,
                  mode="", actor=None, env_roll=False, files=None,
                  worktree="", goal_id=None, segment_index=None,
-                 approved=False, project_id=None) -> dict:
+                 approved=False, project_id=None, resources=None,
+                 spec_brief=None, build_kind=None, stage=None) -> dict:
         eff_pid = project_id if project_id else self.project_id
         effective_mode = mode if mode in VALID_MODES else (
             "dry_run" if dry_run else "live")
@@ -625,7 +851,8 @@ class Harness:
                     actor=actor, env_roll=env_roll, files=files,
                     worktree=worktree, goal_id=goal_id,
                     segment_index=segment_index, approved=approved,
-                    project_id=eff_pid))
+                    project_id=eff_pid, resources=resources,
+                    spec_brief=spec_brief, build_kind=build_kind, stage=stage))
             return self._dispatch_bg(
                 intent=intent, track_id=track_id, sub_track_id=sub_track_id,
                 runner=runner, branch=branch, thread_id=thread_id,
@@ -634,7 +861,8 @@ class Harness:
                 actor=actor, env_roll=env_roll, files=files,
                 worktree=worktree, goal_id=goal_id,
                 segment_index=segment_index, approved=approved,
-                project_id=eff_pid)
+                project_id=eff_pid, resources=resources,
+                spec_brief=spec_brief, build_kind=build_kind, stage=stage)
         intent = (intent or "").strip()
         if not intent:
             raise ValueError("intent is required")
@@ -645,11 +873,20 @@ class Harness:
         est = estimate_tokens(intent)
         cred_ref = self.registry.get(runner).spec.get("cred_ref")
         file_list = self._normalize_files(files)
+        extra_resources = resources if isinstance(resources, dict) else {}
         with self.conn() as c:
             lm = self._lock_manager(c)
-            wip = self._wip_cap_blocked(c, actor)
+            wip = self._wip_cap_blocked(c, actor, eff_pid)
             if wip and not approved:
                 return wip
+            gov_res = self._governance_dispatch_eval(
+                c, eff_pid=eff_pid, branch=branch, namespace=namespace,
+                resources=extra_resources, est_tokens=est, actor=actor,
+                approved=approved, spec_brief=spec_brief,
+                build_kind=build_kind)
+            if gov_res.get("final") == "block":
+                return self._gov_blocked_response(gov_res)
+            gov_gate = gov_res.get("final") == "gate"
             resources = self._dispatch_resource_keys(
                 branch, namespace, env_roll, file_list, worktree)
             vet = self.policy.vet_dispatch(
@@ -659,11 +896,20 @@ class Harness:
                 lock_resources=resources, lock_project_id=eff_pid)
             if not vet.allowed:
                 return self._blocked_dispatch(vet)
-            gate_blocked = bool(vet.requires_gate and not approved)
-            gate_kind = (self._gate_kind(branch, namespace)
-                         if gate_blocked else "")
-            gate_reason = (self._format_gate_reason(gate_kind, vet.reason)
-                           if gate_blocked else "")
+            gate_blocked = bool((vet.requires_gate or gov_gate) and not approved)
+            gate_kind = ""
+            if gate_blocked:
+                if vet.requires_gate:
+                    gate_kind = self._gate_kind(branch, namespace)
+                else:
+                    gate_kind = "protected_resource"
+            if gate_blocked:
+                gate_reason = (self._format_gate_reason(gate_kind, vet.reason)
+                               if vet.requires_gate else
+                               ((gov_res.get("primary") or {}).get("reason")
+                                or "governance gate required"))
+            else:
+                gate_reason = ""
             title = intent if len(intent) <= 80 else intent[:77] + "..."
             task_id = None
             if gate_blocked:
@@ -680,7 +926,8 @@ class Harness:
                     project_id=eff_pid, requires_gate=True,
                     branch=branch, namespace=namespace, mode="dry_run",
                     scope_json=json.dumps(file_list), goal_id=goal_id,
-                    segment_index=int(segment_index or 0))
+                    segment_index=int(segment_index or 0),
+                    stage=stage or "", resources=extra_resources)
 
             if gate_blocked:
                 # Gate-blocked dispatches never hold resource leases.
@@ -703,12 +950,21 @@ class Harness:
                     db.create_escalation(
                         c, goal_id=goal_id, task_id=task_id, kind="hard_gate",
                         question=gate_reason or "gate approval required")
+                approval = self._create_gate_approval(
+                    c, task_id=task_id, goal_id=goal_id, project_id=eff_pid,
+                    actor=actor, summary=gate_reason, gate_kind=gate_kind,
+                    branch=branch, namespace=namespace,
+                    resources=extra_resources, gov=gov_res)
                 result = {
                     "ok": True, "task_id": task_id, "handoff_id": hid,
                     "status": "blocked", "requires_gate": True,
                     "gate_reason": gate_reason, "gate_kind": gate_kind,
                     "summary": summary, "mode": "dry_run", "async_bg": False,
                 }
+                if approval:
+                    result["approval_id"] = approval.get("id")
+                if gov_res.get("warnings"):
+                    result["warnings"] = gov_res["warnings"]
                 if thread_id:
                     card = {"kind": "dispatch", "runner": runner,
                             "track_id": track_id, "status": "blocked",
@@ -738,7 +994,8 @@ class Harness:
                 project_id=eff_pid, requires_gate=False,
                 branch=branch, namespace=namespace, mode="dry_run",
                 scope_json=json.dumps(file_list), goal_id=goal_id,
-                segment_index=int(segment_index or 0))
+                segment_index=int(segment_index or 0), stage=stage or "",
+                resources=extra_resources)
             if lock_keys:
                 db.bind_lock_task(c, lock_keys, task_id,
                                   project_id=eff_pid)
@@ -784,6 +1041,8 @@ class Harness:
                     "async_bg": False,
                     "goal_id": goal_id,
                 }
+                if gov_res.get("warnings"):
+                    result["warnings"] = gov_res["warnings"]
                 if thread_id:
                     card = {"kind": "dispatch", "runner": runner,
                             "track_id": track_id,
@@ -830,7 +1089,9 @@ class Harness:
                      branch="", thread_id=None, namespace="", model_alias=None,
                      approval_reason="", mode="live", actor=None,
                      env_roll=False, files=None, worktree="", goal_id=None,
-                     segment_index=None, approved=False, project_id=None) -> dict:
+                     segment_index=None, approved=False, project_id=None,
+                     resources=None, spec_brief=None, build_kind=None,
+                     stage=None) -> dict:
         """Non-blocking live/shadow dispatch: register the run, return at once,
         finish the worker on a daemon thread."""
         eff_pid = project_id if project_id else self.project_id
@@ -848,12 +1109,21 @@ class Harness:
         r = self.registry.get(runner)
         cred_ref = r.spec.get("cred_ref")
         file_list = self._normalize_files(files)
+        extra_resources = resources if isinstance(resources, dict) else {}
         lock_keys = []
         with self.conn() as c:
             lm = self._lock_manager(c)
-            wip = self._wip_cap_blocked(c, actor)
+            wip = self._wip_cap_blocked(c, actor, eff_pid)
             if wip and not approved:
                 return wip
+            gov_res = self._governance_dispatch_eval(
+                c, eff_pid=eff_pid, branch=branch, namespace=namespace,
+                resources=extra_resources, est_tokens=est, actor=actor,
+                approved=approved, spec_brief=spec_brief,
+                build_kind=build_kind)
+            if gov_res.get("final") == "block":
+                return self._gov_blocked_response(gov_res)
+            gov_gate = gov_res.get("final") == "gate"
             resources = self._dispatch_resource_keys(
                 branch, namespace, env_roll, file_list, worktree)
             vet = self.policy.vet_dispatch(
@@ -863,13 +1133,13 @@ class Harness:
                 lock_resources=resources, lock_project_id=eff_pid)
             if not vet.allowed:
                 return self._blocked_dispatch(vet)
-            if not vet.requires_gate or approved:
+            if (not (vet.requires_gate or gov_gate)) or approved:
                 lock_res = self._acquire_dispatch_locks(lm, actor, resources, project_id=eff_pid)
                 if not lock_res.get("ok"):
                     return self._blocked_dispatch_lock(lock_res)
                 lock_keys = [lk["resource_key"]
                              for lk in lock_res.get("locks") or []]
-        if vet.requires_gate and not approved:
+        if (vet.requires_gate or gov_gate) and not approved:
             # Gate decisions are handled immediately (identical to sync path).
             return _run_sync(self.dispatch_live(
                 intent=intent, track_id=track_id, sub_track_id=sub_track_id,
@@ -878,7 +1148,8 @@ class Harness:
                 approval_reason=approval_reason, mode=mode, actor=actor,
                 env_roll=env_roll, files=file_list, worktree=worktree,
                 goal_id=goal_id, segment_index=segment_index, approved=False,
-                project_id=eff_pid))
+                project_id=eff_pid, resources=extra_resources,
+                spec_brief=spec_brief, build_kind=build_kind, stage=stage))
 
         policy = self.config.get("policy", {})
         if (not approval_reason and policy.get("standing_dev_approval")
@@ -903,7 +1174,8 @@ class Harness:
                     project_id=eff_pid, branch=branch,
                     namespace=namespace, mode=mode,
                     scope_json=json.dumps(file_list), goal_id=goal_id,
-                    segment_index=int(segment_index or 0))
+                    segment_index=int(segment_index or 0), stage=stage or "",
+                    resources=extra_resources)
                 if lock_keys:
                     db.bind_lock_task(c, lock_keys, task_id,
                                       project_id=eff_pid)
@@ -942,9 +1214,12 @@ class Harness:
             name=f"director-bg-{run_id}", daemon=True)
         self.bg_threads[run_id] = th
         th.start()
-        return {"ok": True, "task_id": task_id, "run_id": run_id,
-                "status": "running", "live": True, "mode": mode,
-                "async_bg": True, "goal_id": goal_id}
+        bg_out = {"ok": True, "task_id": task_id, "run_id": run_id,
+                  "status": "running", "live": True, "mode": mode,
+                  "async_bg": True, "goal_id": goal_id}
+        if gov_res.get("warnings"):
+            bg_out["warnings"] = gov_res["warnings"]
+        return bg_out
 
     def _run_bg_thread(self, **kw) -> None:
         try:
@@ -1085,7 +1360,8 @@ class Harness:
                             model_alias=None, approval_reason="",
                             mode="live", actor=None, env_roll=False, files=None,
                             worktree="", goal_id=None, segment_index=None,
-                            approved=False, project_id=None) -> dict:
+                            approved=False, project_id=None, resources=None,
+                            spec_brief=None, build_kind=None, stage=None) -> dict:
         eff_pid = project_id if project_id else self.project_id
         intent = (intent or "").strip()
         if not intent:
@@ -1103,11 +1379,20 @@ class Harness:
         r = self.registry.get(runner)
         cred_ref = r.spec.get("cred_ref")
         file_list = self._normalize_files(files)
+        extra_resources = resources if isinstance(resources, dict) else {}
         with self.conn() as c:
             lm = self._lock_manager(c)
-            wip = self._wip_cap_blocked(c, actor)
+            wip = self._wip_cap_blocked(c, actor, eff_pid)
             if wip and not approved:
                 return wip
+            gov_res = self._governance_dispatch_eval(
+                c, eff_pid=eff_pid, branch=branch, namespace=namespace,
+                resources=extra_resources, est_tokens=est, actor=actor,
+                approved=approved, spec_brief=spec_brief,
+                build_kind=build_kind)
+            if gov_res.get("final") == "block":
+                return self._gov_blocked_response(gov_res)
+            gov_gate = gov_res.get("final") == "gate"
             resources = self._dispatch_resource_keys(
                 branch, namespace, env_roll, file_list, worktree)
             vet = self.policy.vet_dispatch(
@@ -1117,11 +1402,17 @@ class Harness:
                 lock_resources=resources, lock_project_id=eff_pid)
             if not vet.allowed:
                 return self._blocked_dispatch(vet)
-            gate_blocked = bool(vet.requires_gate and not approved)
-            gate_kind = (self._gate_kind(branch, namespace)
-                         if gate_blocked else "")
-            gate_reason = (self._format_gate_reason(gate_kind, vet.reason)
-                           if gate_blocked else "")
+            gate_blocked = bool((vet.requires_gate or gov_gate) and not approved)
+            gate_kind = ""
+            if gate_blocked:
+                gate_kind = (self._gate_kind(branch, namespace)
+                             if vet.requires_gate else "protected_resource")
+            gate_reason = ""
+            if gate_blocked:
+                gate_reason = (self._format_gate_reason(gate_kind, vet.reason)
+                               if vet.requires_gate else
+                               ((gov_res.get("primary") or {}).get("reason")
+                                or "governance gate required"))
             title = intent if len(intent) <= 80 else intent[:77] + "..."
             task_id = None
             if gate_blocked:
@@ -1138,7 +1429,8 @@ class Harness:
                     project_id=eff_pid, requires_gate=True,
                     branch=branch, namespace=namespace, mode=mode,
                     scope_json=json.dumps(file_list), goal_id=goal_id,
-                    segment_index=int(segment_index or 0))
+                    segment_index=int(segment_index or 0), stage=stage or "",
+                    resources=extra_resources)
 
         if gate_blocked:
             ho = Handoff(
@@ -1163,11 +1455,21 @@ class Harness:
                     db.create_escalation(
                         c, goal_id=goal_id, task_id=task_id, kind="hard_gate",
                         question=gate_reason or "gate approval required")
-            return {"ok": True, "task_id": task_id, "handoff_id": hid,
-                    "status": "blocked", "requires_gate": True,
-                    "gate_reason": gate_reason, "gate_kind": gate_kind,
-                    "summary": summary, "run_id": None, "live": True,
-                    "mode": mode, "async_bg": False, "goal_id": goal_id}
+                approval = self._create_gate_approval(
+                    c, task_id=task_id, goal_id=goal_id, project_id=eff_pid,
+                    actor=actor, summary=gate_reason, gate_kind=gate_kind,
+                    branch=branch, namespace=namespace,
+                    resources=extra_resources, gov=gov_res)
+            out = {"ok": True, "task_id": task_id, "handoff_id": hid,
+                   "status": "blocked", "requires_gate": True,
+                   "gate_reason": gate_reason, "gate_kind": gate_kind,
+                   "summary": summary, "run_id": None, "live": True,
+                   "mode": mode, "async_bg": False, "goal_id": goal_id}
+            if approval:
+                out["approval_id"] = approval.get("id")
+            if gov_res.get("warnings"):
+                out["warnings"] = gov_res["warnings"]
+            return out
 
         lock_keys: list[str] = []
         with self.conn() as c:
@@ -1189,7 +1491,8 @@ class Harness:
                 person_id=actor or self.person_id, project_id=eff_pid,
                 requires_gate=False, branch=branch, namespace=namespace,
                 mode=mode, scope_json=json.dumps(file_list), goal_id=goal_id,
-                segment_index=int(segment_index or 0))
+                segment_index=int(segment_index or 0), stage=stage or "",
+                resources=extra_resources)
             if lock_keys:
                 db.bind_lock_task(c, lock_keys, task_id,
                                   project_id=eff_pid)
@@ -1296,6 +1599,8 @@ class Harness:
                     "summary": summary, "run_id": sink.run_id, "live": True,
                     "mode": mode, "async_bg": False, "goal_id": goal_id,
                 }
+                if gov_res.get("warnings"):
+                    result["warnings"] = gov_res["warnings"]
                 if thread_id:
                     card = {"kind": "dispatch", "runner": runner,
                             "track_id": track_id, "status": task_status,
@@ -1396,12 +1701,13 @@ class Harness:
             return None
 
     # ---- team assignment + pool view helpers -------------------------
-    def _sync_assignments(self, c) -> tuple[list[dict], list[dict]]:
-        board = db.board(c, scope=self.scope)
+    def _sync_assignments(self, c, scope=None) -> tuple[list[dict], list[dict]]:
+        scope = scope if scope is not None else self.scope
+        board = db.board(c, scope=scope)
         members = db.list_members(c)
         runs = db.active_runs(c)
         locks = db.active_locks(c)
-        tasks = db.list_tasks(c, scope=self.scope)
+        tasks = db.list_tasks(c, scope=scope)
         suggestions = assign.suggest(board, members, runs, locks, tasks=tasks)
         existing = db.list_assignments(c)
         index = {(a.get("suggested_person_id"), a.get("track_id"),
@@ -1429,32 +1735,67 @@ class Harness:
                 s["id"] = aid
         return db.list_assignments(c), suggestions
 
-    def _get_topology(self) -> dict:
-        """Live agent topology: nodes + directed edges grounded in director.db."""
+    def _get_topology(self, project_id: str | None = None) -> dict:
+        """Live agent topology: nodes + directed edges grounded in director.db.
+
+        When project_id is given, counts are scoped to that project so the
+        graph reflects the selected project's work.
+        """
+        pid = (project_id or "").strip() or None
         with self.conn() as c:
             members = db.list_members(c)
-            active_runs = db.active_runs(c)
-            recent_runs = [dict(r) for r in c.execute(
-                "SELECT * FROM agent_runs WHERE finished_at IS NOT NULL "
-                "ORDER BY finished_at DESC LIMIT 6").fetchall()]
-            handoff_count = c.execute(
-                "SELECT COUNT(*) n FROM handoffs").fetchone()["n"]
-            decision_count = c.execute(
-                "SELECT COUNT(*) n FROM decisions").fetchone()["n"]
-            task_count = c.execute(
-                "SELECT COUNT(*) n FROM tasks").fetchone()["n"]
-            member_msg_counts = {
-                r["person_id"]: r["n"] for r in c.execute(
-                    "SELECT ct.person_id, COUNT(*) n FROM chat_messages cm "
-                    "JOIN chat_threads ct ON ct.id = cm.thread_id "
-                    "WHERE cm.role='user' AND ct.person_id IS NOT NULL "
-                    "GROUP BY ct.person_id").fetchall()
-            }
-            runner_counts = {
-                r["runner_id"]: r["n"] for r in c.execute(
-                    "SELECT runner_id, COUNT(*) n FROM agent_runs "
-                    "GROUP BY runner_id").fetchall()
-            }
+            active_runs = (db.active_runs(c, project_id=pid) if pid
+                           else db.active_runs(c))
+            if pid:
+                recent_runs = [dict(r) for r in c.execute(
+                    "SELECT * FROM agent_runs WHERE finished_at IS NOT NULL "
+                    "AND project_id IS ? ORDER BY finished_at DESC LIMIT 6",
+                    (pid,)).fetchall()]
+                handoff_count = c.execute(
+                    "SELECT COUNT(*) n FROM handoffs WHERE project_id IS ?",
+                    (pid,)).fetchone()["n"]
+                decision_count = c.execute(
+                    "SELECT COUNT(*) n FROM decisions WHERE project_id IS ?",
+                    (pid,)).fetchone()["n"]
+                task_count = c.execute(
+                    "SELECT COUNT(*) n FROM tasks WHERE project_id IS ?",
+                    (pid,)).fetchone()["n"]
+                member_msg_counts = {
+                    r["person_id"]: r["n"] for r in c.execute(
+                        "SELECT ct.person_id, COUNT(*) n FROM chat_messages cm "
+                        "JOIN chat_threads ct ON ct.id = cm.thread_id "
+                        "WHERE cm.role='user' AND ct.person_id IS NOT NULL "
+                        "AND ct.project_id IS ? GROUP BY ct.person_id",
+                        (pid,)).fetchall()
+                }
+                runner_counts = {
+                    r["runner_id"]: r["n"] for r in c.execute(
+                        "SELECT runner_id, COUNT(*) n FROM agent_runs "
+                        "WHERE project_id IS ? GROUP BY runner_id",
+                        (pid,)).fetchall()
+                }
+            else:
+                recent_runs = [dict(r) for r in c.execute(
+                    "SELECT * FROM agent_runs WHERE finished_at IS NOT NULL "
+                    "ORDER BY finished_at DESC LIMIT 6").fetchall()]
+                handoff_count = c.execute(
+                    "SELECT COUNT(*) n FROM handoffs").fetchone()["n"]
+                decision_count = c.execute(
+                    "SELECT COUNT(*) n FROM decisions").fetchone()["n"]
+                task_count = c.execute(
+                    "SELECT COUNT(*) n FROM tasks").fetchone()["n"]
+                member_msg_counts = {
+                    r["person_id"]: r["n"] for r in c.execute(
+                        "SELECT ct.person_id, COUNT(*) n FROM chat_messages cm "
+                        "JOIN chat_threads ct ON ct.id = cm.thread_id "
+                        "WHERE cm.role='user' AND ct.person_id IS NOT NULL "
+                        "GROUP BY ct.person_id").fetchall()
+                }
+                runner_counts = {
+                    r["runner_id"]: r["n"] for r in c.execute(
+                        "SELECT runner_id, COUNT(*) n FROM agent_runs "
+                        "GROUP BY runner_id").fetchall()
+                }
 
         mon = self.monitor.status()
         total_kicks = int(mon.get("total_kicks") or 0)
@@ -1584,13 +1925,40 @@ class Harness:
     # ---- identity + actor helpers --------------------------------------
     def _me_person_id(self, headers: dict | None = None) -> str:
         """Authenticated identity, matching the /api/me person_id exactly."""
+        principal = self._principal
+        if principal is not None:
+            return principal.user_id
         cf_email = ""
         if headers:
             h = {k.lower(): v for k, v in headers.items()}
             cf_email = h.get("cf-access-authenticated-user-email", "").strip()
         return (cf_email or self.person_id
+                or os.environ.get("VOYAGE_DEFAULT_USER")
                 or os.environ.get("DIRECTOR_DEFAULT_USER", "local")
                 or "local")
+
+    def _actor_can(self, c, principal, capability: str, actor: str | None,
+                   project_id: str | None = None) -> bool:
+        """Capability check for an effective actor (local-mode legacy roster
+        fallback keeps single-user installs backward compatible)."""
+        if principal is None:
+            return False
+        if self.access.mode != "local":
+            return self.access.has(principal, capability, project_id)
+        if actor and actor != principal.user_id:
+            if not self.access.has_user_access_data(actor):
+                m = db.get_member(c, actor)
+                if not m:
+                    return False
+                role = (m.get("role") or "").strip().lower()
+                if role == "lead" and capability in (
+                        "gate.approve", "gate.approve.protected",
+                        "work.override_locks", "work.manage"):
+                    return True
+                return False
+            actor_principal = self.access.principal_for_user(actor)
+            return self.access.has(actor_principal, capability, project_id)
+        return self.access.has(principal, capability, project_id)
 
     def _chat_actor(self, body: dict, headers: dict | None = None) -> str:
         """Actor for chat/thread creation; defaults to the /api/me identity."""
@@ -1618,6 +1986,7 @@ class Harness:
                 "id": pid,
                 "name": str(p.get("name") or pid),
                 "description": str(p.get("description") or ""),
+                "template": p.get("template"),
             })
         for p in discover_projects():
             if p["id"] in seen:
@@ -1626,15 +1995,138 @@ class Harness:
             out.append(p)
         return out
 
+    def _decide_approval_request(self, approval_id: str, body: dict,
+                                 headers: dict | None = None):
+        """Unified approval decision: approve resumes dispatch, deny blocks."""
+        principal = self._principal
+        decision = (body.get("decision") or body.get("action") or "approve")
+        note = (body.get("note") or body.get("decision_note")
+                or body.get("approval_note") or body.get("answer") or "")
+        actor = (body.get("actor") or body.get("person_id")
+                 or body.get("member")
+                 or (principal.user_id if principal else self.person_id) or "")
+        with self.conn() as c:
+            appr = self.governance.get_approval(c, approval_id)
+            if not appr:
+                return 404, {"ok": False, "code": "not_found",
+                             "error": "unknown approval request"}
+            if appr.get("status") != "pending":
+                return 409, {"ok": False, "code": "not_pending",
+                             "error": f"approval is already {appr.get('status')}"}
+            req_cap = appr.get("required_capability") or "gate.approve"
+            if not self._actor_can(c, principal, req_cap, actor,
+                                   appr.get("project_id") or None):
+                return 403, {
+                    "ok": False, "code": "rbac_forbidden",
+                    "capability": req_cap,
+                    "project_id": appr.get("project_id") or "",
+                    "approval_id": approval_id,
+                    "error": f"forbidden: requires {req_cap}",
+                }
+            status, res = self.governance.decide_approval(
+                c, approval_id, decision, actor=actor, note=note)
+            if status != 200:
+                return status, res
+            if res.get("decision") == "deny":
+                return 200, {
+                    "ok": True, "approval": res.get("approval"),
+                    "decision": "deny", "status": "denied",
+                    "task_id": appr.get("task_id"),
+                    "gate_kind": (appr.get("payload") or {}).get("gate_kind") or "",
+                }
+            task_id = appr.get("task_id")
+            payload = appr.get("payload") or {}
+        if not task_id:
+            return 200, {"ok": True, "approval": res.get("approval"),
+                         "decision": "approve", "status": "approved"}
+        with self.conn() as c:
+            task = db.get_task(c, task_id)
+        if not task:
+            return 200, {"ok": True, "approval": res.get("approval"),
+                         "decision": "approve", "status": "running",
+                         "task_id": task_id}
+        orig_intent = (task.get("intent") or task.get("title") or "").strip()
+        approval_note = (note or "").strip()
+        resume_intent = (
+            f"[GATE-APPROVED] approved by {actor or 'system'}"
+            + (f": {approval_note}" if approval_note else "")
+            + f"\n\n{orig_intent}")
+        orig_mode = (task.get("mode") or "").strip()
+        if orig_mode not in VALID_MODES:
+            orig_mode = ("dry_run" if os.environ.get("CAPTAIN_DISABLE_LIVE")
+                         else "live")
+        req_mode = (body.get("mode") or "").strip()
+        if req_mode in VALID_MODES:
+            orig_mode = req_mode
+        resume_files = self._normalize_files(
+            body.get("files"), task.get("scope_json"))
+        resumed = None
+        resume_error = None
+        try:
+            resumed = self.dispatch(
+                intent=resume_intent,
+                track_id=task.get("track_id"),
+                sub_track_id=task.get("sub_track_id"),
+                runner=(body.get("runner") or task.get("runner")
+                        or self._default_worker_runner()),
+                branch=(body.get("branch") or task.get("branch")
+                        or payload.get("branch") or ""),
+                namespace=(body.get("namespace") or task.get("namespace")
+                           or payload.get("namespace") or ""),
+                resources=(payload.get("resources") if isinstance(
+                    payload.get("resources"), dict) else None),
+                files=resume_files if resume_files else None,
+                dry_run=(orig_mode == "dry_run"),
+                mode=orig_mode, thread_id=body.get("thread_id"),
+                actor=actor, approved=True, goal_id=task.get("goal_id"),
+                segment_index=int(task.get("segment_index") or 0),
+                async_bg=False)
+        except Exception as exc:
+            resume_error = str(exc)
+        out = {
+            "ok": True, "approval": res.get("approval"), "decision": "approve",
+            "status": "running", "task_id": task_id, "approved_by": actor,
+            "gate_kind": payload.get("gate_kind") or "",
+            "resumed": resumed,
+            "resumed_task_id": (resumed or {}).get("task_id"),
+            "run_id": (resumed or {}).get("run_id"),
+        }
+        if resume_error:
+            out["resume_error"] = resume_error
+        return 200, out
+
     # ---- request router (shared by HTTP server + tests) ---------------
     def route(self, method: str, path: str, body: dict | None,
-              headers: dict | None = None) -> tuple[int, dict]:
+              headers: dict | None = None,
+              remote_addr: str | None = None) -> tuple[int, dict]:
         body = body or {}
+        method = (method or "GET").upper()
         try:
+            principal = self.access.authenticate(headers or {}, remote_addr)
+            if path.startswith("/api/"):
+                if principal is None:
+                    return 401, {
+                        "ok": False,
+                        "code": self.access.last_error_code or "unauthenticated",
+                        "error": (self.access.last_error_message
+                                  or "authentication required"),
+                    }
+                self._principal = principal
+                project_id = self.access._project_from_request(body, path)
+                if project_id is None and self.project_id:
+                    project_id = self.project_id
+                deny = self.access.authorize(
+                    method, path, body, principal, project_id=project_id)
+                if deny is not None:
+                    return deny
+            else:
+                self._principal = principal
             if method == "GET":
                 return self._get(path, headers=headers)
             if method == "POST":
                 return self._post(path, body, headers=headers)
+            if method in ("PUT", "DELETE"):
+                return self._access_write(method, path, body, headers=headers)
             return 405, {"error": "method not allowed"}
         except (ValueError, KeyError) as e:
             return 400, {"error": str(e)}
@@ -1672,17 +2164,76 @@ class Harness:
                                   if query_params.get("token_budget") else None))
                 return 200, {"ok": True, **res}
             if path == "/api/me":
+                principal = self._principal
                 cf_email = ""
                 if headers:
                     h = {k.lower(): v for k, v in headers.items()}
                     cf_email = h.get("cf-access-authenticated-user-email", "").strip()
-                person_id = (cf_email or self.person_id
-                             or os.environ.get("DIRECTOR_DEFAULT_USER", "local")
-                             or "local")
+                person_id = (principal.user_id if principal is not None else
+                             (cf_email or self.person_id
+                              or os.environ.get("VOYAGE_DEFAULT_USER")
+                              or os.environ.get("DIRECTOR_DEFAULT_USER", "local")
+                              or "local"))
+                email = (principal.email if principal is not None and principal.email
+                         else (cf_email or None))
                 return 200, {"ok": True, "person_id": person_id,
-                             "email": cf_email or None}
+                             "email": email}
+            if path == "/api/me/capabilities":
+                project_ids = [p["id"] for p in self._list_projects()]
+                return 200, self.access.me_capabilities(
+                    self._principal, project_ids=project_ids)
+            if path == "/api/me/tokens":
+                return 200, self.access.list_tokens(
+                    owner_user_id=self._principal.user_id)
+            if path == "/api/admin/access/overview":
+                projects = self._list_projects()
+                return 200, self.access.overview(
+                    project_ids=[p["id"] for p in projects], projects=projects)
+            if path == "/api/admin/access/users":
+                return 200, self.access.list_users()
+            if path == "/api/admin/access/roles":
+                return 200, self.access.list_roles()
+            if path == "/api/admin/access/tokens":
+                return 200, self.access.list_tokens()
+            if path == "/api/admin/access/audit":
+                return 200, self.access.list_audit(
+                    limit=query_params.get("limit") or 100,
+                    actor=query_params.get("actor") or None,
+                    action=query_params.get("action") or None,
+                    allowed=query_params.get("allowed"))
+            if path == "/api/admin/access/matrix":
+                return 200, self.access.admin_matrix(
+                    project_id=(query_params.get("project_id") or "").strip()
+                    or None)
             if path == "/api/projects":
-                return 200, {"ok": True, "projects": self._list_projects()}
+                projects = self._list_projects()
+                principal = self._principal
+                if (principal is not None and self.access.mode != "local"
+                        and not self.access.is_admin(principal)):
+                    allowed = {m["project_id"] for m in
+                               self.access.project_memberships_for(
+                                   principal.user_id)}
+                    projects = [p for p in projects if p.get("id") in allowed]
+                enriched = []
+                for p in projects:
+                    item = dict(p)
+                    try:
+                        info = self._template_info(c, p.get("id"), p)
+                        item.setdefault("template", info.get("template"))
+                        item.update({
+                            "template": info.get("template"),
+                            "template_name": info.get("template_name"),
+                            "terminology": info.get("terminology"),
+                            "stages": info.get("stages"),
+                            "artifacts": info.get("artifacts"),
+                            "resources": info.get("resources"),
+                            "enabled_panels": info.get("enabled_panels"),
+                            "labels": info.get("labels"),
+                        })
+                    except Exception:
+                        pass
+                    enriched.append(item)
+                return 200, {"ok": True, "projects": enriched}
             if path == "/api/config":
                 return 200, self.config_view()
             if path == "/api/monitor/status":
@@ -1736,10 +2287,9 @@ class Harness:
                 return 200, {"ok": True, "chunks": rows}
             if path == "/api/tracks":
                 scope = self._get_scope(query_params)
-                rows = db.board(c, scope=scope)
-                # Unscoped harness: lazily seed configured project-specific
-                # tracks so per-project switching has its own board.
-                if not rows and scope and scope[0] is None and scope[1]:
+                # Unscoped harness: idempotently seed configured project
+                # tracks so each project loads its own distinct board.
+                if scope and scope[0] is None and scope[1]:
                     qp = scope[1]
                     project_ids = {p.get("id") for p in self._list_projects()}
                     if qp in project_ids:
@@ -1748,9 +2298,9 @@ class Harness:
                                 self.person_id or "local", qp)
                             db.seed_tracks(c, scoped.get("tracks") or [],
                                            person_id=None, project_id=qp)
-                            rows = db.board(c, scope=scope)
                         except Exception:
-                            rows = []
+                            pass
+                rows = db.board(c, scope=scope)
                 return 200, {"tracks": rows}
             if path == "/api/tasks":
                 return 200, {"tasks": db.list_tasks(c, scope=self._get_scope(query_params))}
@@ -1774,6 +2324,15 @@ class Harness:
                 qp_project = (query_params.get("project_id") or "").strip() or None
                 return 200, {"threads": db.list_threads(
                     c, actor=actor, project_id=qp_project or self.project_id)}
+            if path == "/api/threads/canonical":
+                actor = (query_params.get("actor") or "").strip() or None
+                qp_project = ((query_params.get("project_id") or "").strip()
+                              or self.project_id or None)
+                thread = db.find_project_thread(
+                    c, actor or self._me_person_id(headers), qp_project)
+                return 200, {"ok": True,
+                             "thread_id": (thread or {}).get("id"),
+                             "thread": thread}
             if path.startswith("/api/threads/") and path.endswith("/messages"):
                 tid = path.split("/")[3]
                 actor = query_params.get("actor") or None
@@ -1781,8 +2340,11 @@ class Harness:
             if path == "/api/decisions":
                 status_f = query_params.get("status") or None
                 track_f = query_params.get("track_id") or None
+                qp_project = ((query_params.get("project_id") or "").strip()
+                              or self.project_id or None)
                 return 200, {"decisions": db.list_decisions(
-                    c, status=status_f, track_id=track_f)}
+                    c, status=status_f, track_id=track_f,
+                    project_id=qp_project)}
             if path == "/api/agents":
                 policy = self.config.get("policy") or {}
                 silent_s = policy.get("silent_hang_s",
@@ -1829,14 +2391,17 @@ class Harness:
                     db.active_locks(c, project_id=locks_project)
                     if locks_project else db.active_locks(c))}
             if path == "/api/team/assignments":
-                rows, suggestions = self._sync_assignments(c)
+                rows, suggestions = self._sync_assignments(
+                    c, scope=self._get_scope(query_params))
                 return 200, {"assignments": rows, "suggestions": suggestions}
             if path == "/api/team/pool":
                 return 200, db.pool_summary(c)
             if path == "/api/team/graph":
                 return 200, self._team_snapshot(c)
             if path == "/api/topology":
-                return 200, self._get_topology()
+                qp_project = ((query_params.get("project_id") or "").strip()
+                              or self.project_id or None)
+                return 200, self._get_topology(project_id=qp_project)
             if path == "/api/telemetry":
                 policy = self.config.get("policy") or {}
                 silent_s = policy.get("silent_hang_s", telemetry.DEFAULT_SILENT_HANG_S)
@@ -1883,16 +2448,129 @@ class Harness:
                     "stages": kpis.get("phase_time_pct", {}),
                 }
             if path == "/api/mcp":
+                principal = self._principal
                 if not self._is_admin_request(headers):
-                    return 403, {"ok": False, "error": "forbidden: admin credentials required"}
+                    if not (principal is not None
+                            and principal.auth_method == "token") \
+                            and self.access.mode == "local":
+                        return 403, {"ok": False,
+                                     "error": "forbidden: admin credentials required"}
+                qp_pid = (query_params.get("project_id") or "").strip() or None
+                return 200, mcp_hub.mcp_get_info(self, principal, qp_pid)
+            if path == "/api/mcp/hub":
+                qp_pid = ((query_params.get("project_id") or "").strip()
+                          if "project_id" in query_params else None)
+                return 200, mcp_hub.hub_summary(
+                    c, self.access, self._principal, project_id=qp_pid)
+            if path == "/api/mcp/tools":
+                qp_pid = ((query_params.get("project_id") or "").strip()
+                          if "project_id" in query_params else None)
+                return 200, mcp_hub.unified_catalog(
+                    c, self.access, self._principal, project_id=qp_pid)
+            if path == "/api/mcp/audit":
+                principal = self._principal
+                can_audit = self.access.has(principal, "audit.read")
+                user_filter = None if can_audit else (
+                    principal.user_id if principal else None)
+                since_raw = query_params.get("since_id")
+                try:
+                    since_id = int(since_raw) if since_raw not in (None, "") else None
+                except (TypeError, ValueError):
+                    since_id = None
+                return 200, mcp_hub.list_audit(
+                    c, limit=query_params.get("limit") or 100,
+                    direction=query_params.get("direction") or None,
+                    status=query_params.get("status") or None,
+                    tool=query_params.get("tool") or None,
+                    since_id=since_id, user_id=user_filter)
+            m_srv_tools = re.match(r"^/api/mcp/servers/([^/]+)/tools$", path)
+            if m_srv_tools:
+                srv = mcp_hub.get_server(c, m_srv_tools.group(1))
+                if not srv:
+                    return 404, {"ok": False, "error": "unknown MCP server"}
+                qp_pid = (query_params.get("project_id") or "").strip()
+                if qp_pid and (srv.get("scope") == "project"
+                               and srv.get("project_id") != qp_pid):
+                    return 404, {"ok": False, "error": "unknown MCP server"}
+                return 200, {"ok": True, "server_id": srv["id"],
+                             "tools": mcp_hub.list_server_tools(c, srv["id"])}
+            if path == "/api/governance/rules":
+                qp_pid = (query_params.get("project_id") or "").strip()
+                return 200, self.governance.list_rules(c, qp_pid)
+            if path == "/api/governance/events":
+                since_raw = query_params.get("since_id")
+                try:
+                    since_id = int(since_raw) if since_raw not in (None, "") else None
+                except (TypeError, ValueError):
+                    since_id = None
+                return 200, self.governance.list_events(
+                    c, limit=query_params.get("limit") or 100,
+                    category=query_params.get("category") or None,
+                    outcome=query_params.get("outcome") or None,
+                    rule_id=query_params.get("rule_id") or None,
+                    project_id=(query_params.get("project_id") or "").strip() or None,
+                    since_id=since_id)
+            if path == "/api/governance/approvals":
+                try:
+                    self.governance.expire_and_escalate(c)
+                except Exception:
+                    pass
+                qp_pid = (query_params.get("project_id") or "").strip() or None
+                status = query_params.get("status")
+                if status is None:
+                    status = "pending"
+                if status == "all":
+                    status = None
+                return 200, self.governance.list_approvals(
+                    c, status=status, project_id=qp_pid,
+                    access=self.access, principal=self._principal)
+            if path == "/api/governance/escalations":
+                qp_pid = (query_params.get("project_id") or "").strip() or None
+                rows = db.list_escalations(
+                    c, status=query_params.get("status") or "open")
+                if qp_pid:
+                    rows = [r for r in rows if (r.get("project_id") or "") == qp_pid]
+                return 200, {"ok": True, "escalations": rows}
+            if path == "/api/governance/summary":
+                qp_pid = (query_params.get("project_id") or "").strip()
+                return 200, self.governance.summary(c, qp_pid)
+            if path == "/api/governance/paused":
+                qp_pid = (query_params.get("project_id") or "").strip()
+                return 200, governance.list_paused_tracks(c, qp_pid)
+            if path == "/api/governance/way-of-working/metrics":
+                qp_pid = (query_params.get("project_id") or "").strip()
+                return 200, governance.get_outcome_metric(c, qp_pid)
+            if path == "/api/governance/way-of-working/author-hour":
+                qp_pid = (query_params.get("project_id") or "").strip()
+                return 200, governance.get_author_hour(c, qp_pid)
+            if path == "/api/workspaces/templates":
+                templates = workspaces.load_templates(config_dir())
+                qp_pid = (query_params.get("project_id") or "").strip() or None
+                tpl_list = []
+                for tid, t in templates.items():
+                    tpl_list.append({
+                        "id": tid, "name": t.get("name") or tid,
+                        "description": t.get("description") or "",
+                        "terminology": workspaces.terminology(t),
+                        "stages": t.get("stages") or [],
+                        "resources": workspaces.resource_specs(t),
+                        "artifacts": t.get("artifacts") or [],
+                        "enabled_panels": t.get("enabled_panels") or [],
+                        "labels": t.get("labels") or {},
+                    })
+                current = None
+                if qp_pid:
+                    current = self._template_info(c, qp_pid)
                 return 200, {
                     "ok": True,
-                    "mcp": {
-                        "tools": ["voyage_chat", "board", "decisions",
-                                  "context_search", "dispatch"],
-                        "status": "active",
-                    },
+                    "templates": tpl_list,
+                    "default": workspaces.DEFAULT_TEMPLATE_ID,
+                    "current": current,
                 }
+            if path == "/api/daemon/policy":
+                qp_pid = (query_params.get("project_id") or self.project_id
+                          or "")
+                return 200, self.governance.daemon_policy(c, qp_pid)
             if path == "/api/daemon/nodes":
                 person_id = self._me_person_id(headers)
                 nodes = db.list_daemon_nodes(c, person_id)
@@ -1974,7 +2652,398 @@ class Harness:
             "lines": lines,
         }
 
+    def _access_write(self, method: str, path: str, body: dict, *,
+                      headers: dict | None = None):
+        from urllib.parse import unquote
+        principal = self._principal
+        actor = principal.user_id if principal else None
+        am = principal.auth_method if principal else None
+        clean = path.split("?", 1)[0]
+
+        m = re.match(r"^/api/me/tokens/([^/]+)$", clean)
+        if m and method == "DELETE":
+            return self.access.me_revoke_token(principal, unquote(m.group(1)))
+
+        m = re.match(
+            r"^/api/admin/access/users/([^/]+)/projects/([^/]+)/roles$", clean)
+        if m and method == "PUT":
+            roles = body.get("roles")
+            if not isinstance(roles, list):
+                return 400, {"ok": False, "error": "roles must be a list"}
+            try:
+                res = self.access.set_project_roles(
+                    unquote(m.group(1)), unquote(m.group(2)), roles,
+                    actor=actor, auth_method=am)
+            except ValueError as e:
+                return 400, {"ok": False, "error": str(e)}
+            return 200, res
+
+        m = re.match(r"^/api/admin/access/users/([^/]+)/roles$", clean)
+        if m and method == "PUT":
+            roles = body.get("roles")
+            if not isinstance(roles, list):
+                return 400, {"ok": False, "error": "roles must be a list"}
+            try:
+                res = self.access.set_user_roles(
+                    unquote(m.group(1)), roles, actor=actor, auth_method=am)
+            except ValueError as e:
+                return 400, {"ok": False, "error": str(e)}
+            return 200, res
+
+        m = re.match(r"^/api/admin/access/users/([^/]+)/capabilities$", clean)
+        if m and method == "PUT":
+            try:
+                res = self.access.set_user_capability(
+                    unquote(m.group(1)), body.get("capability") or "",
+                    body.get("effect") or "",
+                    project_id=body.get("project_id") or "",
+                    actor=actor, auth_method=am)
+            except ValueError as e:
+                return 400, {"ok": False, "error": str(e)}
+            return 200, res
+
+        m = re.match(r"^/api/admin/access/users/([^/]+)$", clean)
+        if m and method == "PUT":
+            try:
+                res = self.access.update_user(
+                    unquote(m.group(1)),
+                    display_name=body.get("display_name"),
+                    email=body.get("email"), status=body.get("status"),
+                    actor=actor, auth_method=am)
+            except ValueError as e:
+                return 400, {"ok": False, "error": str(e)}
+            return 200, res
+
+        m = re.match(r"^/api/admin/access/roles/([^/]+)$", clean)
+        if m:
+            rid = unquote(m.group(1))
+            if method == "PUT":
+                try:
+                    res = self.access.update_role(
+                        rid, name=body.get("name"),
+                        description=body.get("description"),
+                        capabilities=body.get("capabilities"),
+                        actor=actor, auth_method=am)
+                except KeyError:
+                    return 404, {"ok": False, "error": "unknown role"}
+                except ValueError as e:
+                    return 400, {"ok": False, "error": str(e)}
+                return 200, res
+            if method == "DELETE":
+                try:
+                    res = self.access.delete_role(
+                        rid, actor=actor, auth_method=am)
+                except KeyError:
+                    return 404, {"ok": False, "error": "unknown role"}
+                except PermissionError as e:
+                    msg = str(e)
+                    code = ("role_builtin" if "builtin" in msg
+                            else "role_assigned")
+                    return 409, {"ok": False, "code": code, "error": msg}
+                return 200, res
+
+        m = re.match(r"^/api/admin/access/tokens/([^/]+)$", clean)
+        if m and method == "DELETE":
+            return self.access.admin_revoke_token(
+                principal, unquote(m.group(1)))
+
+        # ---- MCP hub writes ---------------------------------------------
+        m = re.match(r"^/api/mcp/servers/([^/]+)$", clean)
+        if m and method == "PUT":
+            sid = unquote(m.group(1))
+            with self.conn() as c:
+                try:
+                    view = mcp_hub.update_server(
+                        c, sid, body, actor=actor)
+                except mcp_hub.MCPError as exc:
+                    status = 404 if exc.code == "not_found" else 400
+                    return status, {"ok": False, "code": exc.code,
+                                    "error": str(exc)}
+            return 200, {"ok": True, "server": view,
+                         "id": view.get("id"), **{
+                             k: v for k, v in view.items() if k != "tools"}}
+        if m and method == "DELETE":
+            sid = unquote(m.group(1))
+            with self.conn() as c:
+                try:
+                    res = mcp_hub.delete_server(c, sid)
+                except mcp_hub.MCPError as exc:
+                    return 404, {"ok": False, "code": exc.code,
+                                 "error": str(exc)}
+            return 200, res
+        if method == "PUT" and clean == "/api/mcp/tools/policy":
+            with self.conn() as c:
+                try:
+                    res = mcp_hub.set_tool_policy(
+                        c, scope=body.get("scope") or "inbound",
+                        server_id=body.get("server_id") or "",
+                        tool_name=body.get("tool_name") or body.get("tool") or "",
+                        project_id=body.get("project_id") or "",
+                        role_id=body.get("role_id") or "",
+                        mode=body.get("mode") or "allow", actor=actor)
+                except mcp_hub.MCPError as exc:
+                    return 400, {"ok": False, "code": exc.code,
+                                 "error": str(exc)}
+            try:
+                self.access.audit(
+                    "mcp.tool.toggle", actor_user_id=actor, auth_method=am,
+                    target=f"{body.get('scope') or 'inbound'}:"
+                           f"{body.get('tool_name') or body.get('tool')}",
+                    project_id=body.get("project_id") or "",
+                    detail=f"role={body.get('role_id') or '*'} "
+                           f"mode={body.get('mode') or 'allow'}")
+            except Exception:
+                pass
+            return 200, res
+
+        # ---- governance rule overrides ----------------------------------
+        m = re.match(r"^/api/governance/rules/([^/]+)/override$", clean)
+        if m and method == "DELETE":
+            rid = unquote(m.group(1))
+            pid = ""
+            if "?" in path:
+                from urllib.parse import parse_qs
+                qs = parse_qs(path.split("?", 1)[1])
+                pid = (qs.get("project_id") or [""])[0].strip()
+            with self.conn() as c:
+                try:
+                    res = self.governance.delete_override(
+                        c, rid, project_id=pid, actor=actor)
+                except governance.GovernanceError as exc:
+                    return exc.status, {"ok": False, "code": exc.code,
+                                        "error": exc.message}
+            try:
+                self.access.audit("rule.override", actor_user_id=actor,
+                                  auth_method=am, target=rid,
+                                  project_id=pid, detail="reverted to baseline")
+            except Exception:
+                pass
+            return 200, res
+        m = re.match(r"^/api/governance/rules/([^/]+)$", clean)
+        if m and method == "PUT":
+            rid = unquote(m.group(1))
+            pid = str(body.get("project_id") or "")
+            with self.conn() as c:
+                try:
+                    res = self.governance.set_override(
+                        c, rid, project_id=pid, mode=body.get("mode"),
+                        params=body.get("params"), actor=actor)
+                except governance.GovernanceError as exc:
+                    return exc.status, {"ok": False, "code": exc.code,
+                                        "error": exc.message}
+            try:
+                self.access.audit(
+                    "rule.override", actor_user_id=actor, auth_method=am,
+                    target=rid, project_id=pid,
+                    detail=f"mode={body.get('mode')}")
+            except Exception:
+                pass
+            return 200, res
+
+        # ---- way-of-working trackers ------------------------------------
+        if method == "PUT" and clean == "/api/governance/way-of-working/metrics":
+            with self.conn() as c:
+                try:
+                    res = governance.set_outcome_metric(
+                        c, project_id=str(body.get("project_id") or ""),
+                        name=body.get("name") or body.get("metric") or "",
+                        current=body.get("current"), target=body.get("target"),
+                        unit=body.get("unit") or "", week=body.get("week"),
+                        actor=actor)
+                except ValueError as exc:
+                    return 400, {"ok": False, "error": str(exc)}
+            return 200, res
+        if method == "PUT" and clean == "/api/governance/way-of-working/author-hour":
+            with self.conn() as c:
+                res = governance.set_author_hour(
+                    c, project_id=str(body.get("project_id") or ""),
+                    day=body.get("day"), start=body.get("start"),
+                    duration_minutes=body.get("duration_minutes"),
+                    completed=body.get("completed"), actor=actor)
+            return 200, res
+        m = re.match(r"^/api/governance/paused/tracks/([^/]+)/(pause|resume)$",
+                     clean)
+        if m and method == "POST":
+            tid = unquote(m.group(1))
+            action = m.group(2)
+            with self.conn() as c:
+                if action == "pause":
+                    res = governance.pause_track(
+                        c, project_id=str(body.get("project_id") or ""),
+                        track_id=tid, name=body.get("name") or tid,
+                        reason=body.get("reason") or "", actor=actor)
+                else:
+                    res = governance.resume_track(
+                        c, project_id=str(body.get("project_id") or ""),
+                        track_id=tid, actor=actor)
+            return 200, res
+
+        return 404, {"ok": False, "error": "not found"}
+
     def _post(self, path, body, *, headers: dict | None = None):
+        principal = self._principal
+        if path == "/api/me/tokens":
+            return self.access.me_create_token(principal, body)
+        if path == "/api/admin/access/users":
+            uid = (body.get("user_id") or body.get("id") or "").strip()
+            if not uid:
+                return 400, {"ok": False, "error": "user_id is required"}
+            try:
+                res = self.access.upsert_user(
+                    uid, display_name=body.get("display_name"),
+                    email=body.get("email"), status=body.get("status"),
+                    actor=principal.user_id if principal else None,
+                    auth_method=principal.auth_method if principal else None)
+            except ValueError as e:
+                return 400, {"ok": False, "error": str(e)}
+            return 200, res
+        if path == "/api/admin/access/roles":
+            try:
+                res = self.access.create_role(
+                    body.get("id"), body.get("name") or "",
+                    description=body.get("description") or "",
+                    capabilities=body.get("capabilities") or [],
+                    actor=principal.user_id if principal else None,
+                    auth_method=principal.auth_method if principal else None)
+            except KeyError as e:
+                return 409, {"ok": False, "error": str(e)}
+            except ValueError as e:
+                return 400, {"ok": False, "error": str(e)}
+            return 200, res
+        if path == "/api/admin/access/tokens":
+            return self.access.admin_create_token(principal, body)
+        # ---- MCP hub ------------------------------------------------
+        if path == "/api/mcp/tools/call":
+            with self.conn() as c:
+                return mcp_hub.call_tool(self, c, principal, body)
+        if path == "/api/mcp/servers":
+            with self.conn() as c:
+                try:
+                    view = mcp_hub.register_server(
+                        c, body, actor=(principal.user_id if principal else None))
+                except mcp_hub.MCPError as exc:
+                    status = 409 if exc.code == "server_exists" else 400
+                    return status, {"ok": False, "code": exc.code,
+                                    "error": str(exc)}
+            return 200, {"ok": True, "server": view, "id": view.get("id"),
+                         "name": view.get("name"),
+                         "health_status": view.get("health_status"),
+                         "last_latency_ms": view.get("last_latency_ms"),
+                         "tools": view.get("tools") or [],
+                         "tool_count": view.get("tool_count", 0)}
+        m = re.match(r"^/api/mcp/servers/([^/]+)/(health|refresh-tools)$", path)
+        if m:
+            sid, action = m.group(1), m.group(2)
+            with self.conn() as c:
+                if action == "health":
+                    try:
+                        res = mcp_hub.health_check_server(
+                            c, sid, policy=self.policy)
+                    except mcp_hub.MCPError as exc:
+                        return 404, {"ok": False, "code": exc.code,
+                                     "error": str(exc)}
+                    server = mcp_hub.get_server(c, sid)
+                    return 200, {**res, "server": mcp_hub._server_row_to_dict(
+                        server, mcp_hub.server_tool_count(c, sid))}
+                try:
+                    res = mcp_hub.refresh_server_tools(c, sid, policy=self.policy)
+                except mcp_hub.MCPError as exc:
+                    return 502, {"ok": False, "code": exc.code,
+                                 "error": str(exc)}
+                server = mcp_hub.get_server(c, sid)
+                return 200, {**res, "server": mcp_hub._server_row_to_dict(
+                    server, mcp_hub.server_tool_count(c, sid))}
+        # ---- governance POST endpoints -------------------------------
+        if path == "/api/governance/validate":
+            subject_type = (body.get("subject_type") or body.get("subject")
+                            or "dispatch")
+            ctx = body.get("context")
+            if not isinstance(ctx, dict):
+                ctx = body.get("ctx") if isinstance(body.get("ctx"), dict) else {}
+            qp_pid = str(body.get("project_id") or "")
+            with self.conn() as c:
+                res = self.governance.evaluate(
+                    subject_type, ctx, project_id=qp_pid, conn=c, dry_run=True)
+            return 200, res
+        m = re.match(r"^/api/governance/approvals/([^/]+)/decide$", path)
+        if m:
+            from urllib.parse import unquote
+            return self._decide_approval_request(
+                unquote(m.group(1)), body, headers=headers)
+        m = re.match(r"^/api/governance/escalations/([^/]+)/answer$", path)
+        if m:
+            from urllib.parse import unquote
+            eid = unquote(m.group(1))
+            with self.conn() as c:
+                rows = db.list_escalations(c, status="open")
+                if not any(r.get("id") == eid for r in rows):
+                    all_rows = db.list_escalations(c)
+                    if not any(r.get("id") == eid for r in all_rows):
+                        return 404, {"ok": False, "error": "unknown escalation"}
+                db.answer_escalation(
+                    c, eid, answer=body.get("answer") or "approved",
+                    answered_by=(principal.user_id if principal else ""))
+            return 200, {"ok": True, "escalation_id": eid}
+        m = re.match(r"^/api/governance/paused/tracks/([^/]+)/(pause|resume)$",
+                     path)
+        if m:
+            from urllib.parse import unquote
+            tid = unquote(m.group(1))
+            with self.conn() as c:
+                if m.group(2) == "pause":
+                    res = governance.pause_track(
+                        c, project_id=str(body.get("project_id") or ""),
+                        track_id=tid, name=body.get("name") or tid,
+                        reason=body.get("reason") or "",
+                        actor=(principal.user_id if principal else None))
+                else:
+                    res = governance.resume_track(
+                        c, project_id=str(body.get("project_id") or ""),
+                        track_id=tid,
+                        actor=(principal.user_id if principal else None))
+            return 200, res
+        m = re.match(
+            r"^/api/governance/way-of-working/tasks/([^/]+)/complete$", path)
+        if m:
+            from urllib.parse import unquote
+            task_id = unquote(m.group(1))
+            with self.conn() as c:
+                task = db.get_task(c, task_id)
+                if not task:
+                    return 404, {"ok": False, "error": "unknown task"}
+                pid = task.get("project_id") or str(body.get("project_id") or "")
+                checklist = body.get("checklist")
+                gov = self.governance.evaluate(
+                    "task_done", {"checklist": checklist}, project_id=pid,
+                    conn=c, log=True, subject_id=task_id,
+                    actor=(principal.user_id if principal else None))
+                if gov.get("final") in ("block", "gate"):
+                    primary = gov.get("primary") or {}
+                    return 403, {
+                        "ok": False, "code": "governance_blocked",
+                        "rule_id": primary.get("rule_id"),
+                        "reason": primary.get("reason") or "Definition of Done incomplete",
+                        "decisions": gov.get("decisions") or [],
+                    }
+                db.update_task(c, task_id, status="done")
+                return 200, {"ok": True, "task_id": task_id, "status": "done",
+                             "warnings": gov.get("warnings") or []}
+        if path == "/api/workspaces/assign":
+            from urllib.parse import unquote
+            pid = str(body.get("project_id") or "").strip()
+            tid = str(body.get("template_id") or body.get("template") or "").strip()
+            if not tid:
+                return 400, {"ok": False, "error": "template_id is required"}
+            templates = workspaces.load_templates(config_dir())
+            if tid not in templates:
+                return 404, {"ok": False, "code": "unknown_template",
+                             "error": f"unknown workspace template: {tid}"}
+            with self.conn() as c:
+                governance.set_project_template_override(
+                    c, pid, tid,
+                    actor=(principal.user_id if principal else None))
+                info = self._template_info(c, pid)
+            return 200, {"ok": True, "project_id": pid, **info}
         if path == "/api/monitor/tick":
             if not self.monitor.enabled and not bool(body.get("force")):
                 return 200, {
@@ -2078,7 +3147,13 @@ class Harness:
                 goal_id=body.get("goal_id"),
                 segment_index=body.get("segment_index"),
                 approved=bool(body.get("approved", False)),
-                project_id=(body.get("project_id") or self.project_id or None))
+                project_id=(body.get("project_id") or self.project_id or None),
+                resources=(body.get("resources") if isinstance(
+                    body.get("resources"), dict) else None),
+                spec_brief=(body.get("spec_brief") if isinstance(
+                    body.get("spec_brief"), dict) else None),
+                build_kind=body.get("build_kind") or body.get("kind") or None,
+                stage=body.get("stage") or "")
         if path == "/api/chat/stream":
             # SSE streaming chat — returns a generator-compatible payload.
             # In the HTTP layer the server sends text/event-stream; here we
@@ -2097,7 +3172,7 @@ class Harness:
             chat_project = self._project_for(body)
             with self.conn() as c:
                 tid = body.get("thread_id")
-                if not tid:
+                if not tid or not db.get_thread(c, tid):
                     tid = db.get_or_create_project_thread(
                         c, chat_actor, chat_project, title=content[:48])
                 prior = db.get_messages(c, tid)
@@ -2121,67 +3196,9 @@ class Harness:
                          "inferred": inferred, "dispatched": dispatched,
                          "mode": chat_mode, "streaming": True}
         if path == "/api/mcp":
-            if not self._is_admin_request(headers):
-                return 403, {"ok": False, "error": "forbidden: admin credentials required"}
-            tool = (body.get("tool") or "").strip()
-            if not tool:
-                return 400, {"ok": False, "error": "tool is required"}
-            if tool not in ("voyage_chat", "board", "decisions",
-                            "context_search", "dispatch"):
-                return 400, {"ok": False, "error": f"unknown tool: {tool}"}
-            with self.conn() as c:
-                if tool == "board":
-                    board_data = db.board(c, scope=self.scope)
-                    return 200, {"ok": True, "tool": tool, "result": board_data}
-                if tool == "decisions":
-                    rows = db.list_decisions(c,
-                                             status=body.get("status") or None,
-                                             track_id=body.get("track_id") or None)
-                    return 200, {"ok": True, "tool": tool, "result": rows}
-                if tool == "context_search":
-                    q = (body.get("query") or body.get("q") or "").strip()
-                    if not q:
-                        return 400, {"ok": False, "error": "query is required for context_search"}
-                    res = context_rag.retrieve(
-                        c, q,
-                        track_id=body.get("track_id") or None,
-                        top_k=int(body.get("top_k") or 4))
-                    return 200, {"ok": True, "tool": tool, "result": res}
-                if tool == "voyage_chat":
-                    content = (body.get("content") or body.get("prompt") or "").strip()
-                    if not content:
-                        return 400, {"ok": False, "error": "content is required for voyage_chat"}
-                    from . import chat
-                    actor = self._chat_actor(body, headers)
-                    chat_project = self._project_for(body)
-                    tid = body.get("thread_id")
-                    if not tid:
-                        tid = db.get_or_create_project_thread(
-                            c, actor, chat_project, title=content[:48])
-                    board_data = db.board(c, scope=self.scope)
-                    prior = db.get_messages(c, tid)
-                    user = db.add_message(c, thread_id=tid, role="user", content=content)
-                    recent = [{"role": m["role"], "content": m["content"]}
-                              for m in prior if m.get("content")][-5:]
-                    reply, inferred, action = chat.reply(self, board_data, content, recent)
-                    asst = db.add_message(c, thread_id=tid, role="assistant", content=reply)
-                    return 200, {"ok": True, "tool": tool, "thread_id": tid,
-                                 "user": user, "assistant": asst}
-                if tool == "dispatch":
-                    intent = (body.get("intent") or "").strip()
-                    track_id = (body.get("track_id") or "").strip()
-                    runner = (body.get("runner") or "").strip()
-                    if not intent or not track_id or not runner:
-                        return 400, {"ok": False,
-                                     "error": "intent, track_id, runner are required for dispatch"}
-                    result = self.dispatch(
-                        intent=intent, track_id=track_id,
-                        sub_track_id=body.get("sub_track_id"),
-                        runner=runner,
-                        branch=body.get("branch", "develop"),
-                        dry_run=body.get("dry_run", True),
-                        thread_id=body.get("thread_id"))
-                    return 200, {"ok": True, "tool": tool, "result": result}
+            if "jsonrpc" not in body and "method" not in body:
+                return mcp_hub.handle_legacy(self, principal, body, headers)
+            return mcp_hub.handle_jsonrpc(self, principal, body)
         if path == "/api/chat":
             content = (body.get("content") or "").strip()
             if not content:
@@ -2196,7 +3213,7 @@ class Harness:
             chat_project = self._project_for(body)
             with self.conn() as c:
                 tid = body.get("thread_id")
-                if not tid:
+                if not tid or not db.get_thread(c, tid):
                     tid = db.get_or_create_project_thread(
                         c, chat_actor, chat_project, title=content[:48])
                 prior = db.get_messages(c, tid)
@@ -2296,6 +3313,17 @@ class Harness:
                 mon = self.config.get("monitor") or {}
                 max_cont = int(body.get("max_continuations")
                                or mon.get("max_continuations") or 3)
+                goal_stage = str(body.get("stage") or body.get("current_stage")
+                                 or "").strip()
+                goal_pid = (body.get("project_id") or self.project_id or "")
+                if goal_stage:
+                    tpl = self._resolve_template(c, goal_pid)
+                    valid = workspaces.stage_ids(tpl)
+                    if valid and goal_stage not in valid:
+                        return 400, {
+                            "ok": False, "code": "invalid_stage",
+                            "error": f"unknown stage '{goal_stage}' for template "
+                                     f"{tpl.get('id')}; valid: {valid}"}
                 gid = db.create_goal(
                     c, title=title, direction=direction, track_id=body.get("track_id"),
                     sub_track_id=body.get("sub_track_id"),
@@ -2308,7 +3336,8 @@ class Harness:
                     runner=body.get("runner") or "",
                     branch=body.get("branch") or "",
                     namespace=body.get("namespace") or "",
-                    files=self._normalize_files(body.get("files")))
+                    files=self._normalize_files(body.get("files")),
+                    stage=goal_stage)
                 result = {"ok": True, "goal_id": gid, "goal": db.get_goal(c, gid)}
                 if body.get("auto_dispatch") or body.get("dispatch"):
                     goal = db.get_goal(c, gid)
@@ -2356,7 +3385,9 @@ class Harness:
                 did = db.record_decision(
                     c, actor=actor, track_id=body.get("track_id"),
                     topic=topic, decision=decision,
-                    status=body.get("status", "open"))
+                    status=body.get("status", "open"),
+                    project_id=self._project_for(body),
+                    person_id=body.get("person_id"))
                 return 200, {"ok": True, "id": did,
                              "decision": db.list_decisions(c, limit=1)[0]}
             if path == "/api/decisions/resolve":
@@ -2371,7 +3402,8 @@ class Harness:
                     c, self._chat_actor(body, headers),
                     self._project_for(body),
                     title=body.get("title") or "New thread")
-                return 200, {"ok": True, "thread_id": tid}
+                return 200, {"ok": True, "thread_id": tid,
+                             "thread": db.get_thread(c, tid)}
             if path == "/api/tracks":
                 name = (body.get("name") or "").strip()
                 if not name:
@@ -2455,11 +3487,13 @@ class Harness:
                 held = lm.held_by(normalized, project_key)
                 force = False
                 if actor:
-                    m = db.get_member(c, actor)
                     if held and held["owner_person_id"] != actor:
-                        if not m or m.get("role") != "lead":
+                        if not self._actor_can(
+                                c, self._principal, "work.override_locks",
+                                actor, project_key):
                             return 403, {
                                 "ok": False, "code": "rbac_forbidden",
+                                "capability": "work.override_locks",
                                 "error": "forbidden: lock owned by another member",
                                 "lock": held,
                             }
@@ -2486,10 +3520,13 @@ class Harness:
                 actor_m = db.get_member(c, actor)
                 assignee_m = db.get_member(c, assignee)
                 if actor != assignee:
-                    if not actor_m or actor_m.get("role") != "lead":
+                    if not self._actor_can(
+                            c, self._principal, "work.manage", actor,
+                            self.project_id):
                         return 403, {
                             "ok": False, "code": "rbac_forbidden",
-                            "error": "forbidden: only lead can assign another member",
+                            "capability": "work.manage",
+                            "error": "forbidden: requires work.manage",
                         }
                 elif actor_m is None:
                     return 403, {"ok": False, "code": "rbac_forbidden",
@@ -2522,7 +3559,9 @@ class Harness:
                     return 404, {"ok": False, "error": "unknown assignment"}
                 if (row.get("claimed_by")
                         and row.get("claimed_by") != assignee
-                        and (not actor_m or actor_m.get("role") != "lead")):
+                        and not self._actor_can(
+                            c, self._principal, "work.manage", actor,
+                            self.project_id)):
                     return 409, {
                         "ok": False, "code": "already_claimed",
                         "error": "assignment already claimed",
@@ -2531,11 +3570,14 @@ class Harness:
                 if (row.get("status") == "suggested"
                         and row.get("suggested_person_id")
                         and row.get("suggested_person_id") != assignee
-                        and (not actor_m or actor_m.get("role") != "lead")):
+                        and not self._actor_can(
+                            c, self._principal, "work.manage", actor,
+                            self.project_id)):
                     return 403, {
                         "ok": False, "code": "rbac_forbidden",
-                        "error": ("forbidden: only lead can claim work "
-                                  "suggested for another member"),
+                        "capability": "work.manage",
+                        "error": ("forbidden: requires work.manage to claim "
+                                  "work suggested for another member"),
                         "assignment": row,
                     }
                 track_id = row.get("track_id") or body.get("track_id")
@@ -2612,6 +3654,29 @@ class Harness:
                 if not row:
                     return 404, {"ok": False, "error": "unknown task",
                                  "task_id": task_id}
+                pending_approval = self.governance.pending_for_task(c, task_id)
+                if pending_approval:
+                    status_c, out_c = self._decide_approval_request(
+                        pending_approval["id"],
+                        {**body, "decision": "approve"}, headers=headers)
+                    if status_c != 200:
+                        return status_c, out_c
+                    gate_kind_c = (out_c.get("gate_kind")
+                                   or (pending_approval.get("payload") or {}).get("gate_kind")
+                                   or "")
+                    legacy_out = {
+                        "ok": True, "task_id": task_id, "status": "running",
+                        "approved_by": out_c.get("approved_by"),
+                        "gate_kind": gate_kind_c,
+                        "resumed": out_c.get("resumed"),
+                        "resumed_task_id": out_c.get("resumed_task_id"),
+                        "run_id": out_c.get("run_id"),
+                        "approval_id": pending_approval["id"],
+                        "approval": out_c.get("approval"),
+                    }
+                    if out_c.get("resume_error"):
+                        legacy_out["resume_error"] = out_c["resume_error"]
+                    return 200, legacy_out
                 h = None
                 if row["handoff_id"]:
                     h = c.execute("SELECT * FROM handoffs WHERE id=?",
@@ -2622,13 +3687,16 @@ class Harness:
                              or "protected branch" in summary
                              or "protected namespace" in summary)
                 actor = (body.get("actor") or body.get("person_id")
-                         or body.get("member") or self.person_id)
+                         or body.get("member") or self.person_id
+                         or (self._principal.user_id if self._principal else None))
                 if protected and actor:
-                    m = db.get_member(c, actor)
-                    if not m or m.get("role") != "lead":
+                    if not self._actor_can(
+                            c, self._principal, "gate.approve.protected",
+                            actor, self.project_id):
                         return 403, {
                             "ok": False, "code": "rbac_forbidden",
-                            "error": "forbidden: only lead can approve protected gate",
+                            "capability": "gate.approve.protected",
+                            "error": "forbidden: requires gate.approve.protected",
                             "task_id": task_id,
                             "gate_kind": gate_kind or "main_gate",
                         }
@@ -2709,8 +3777,11 @@ class Harness:
                 node = db.register_daemon_node(
                     c, person_id=person_id, name=name, workspace=workspace,
                     token_hash=token_hash)
+                dpol = self.governance.daemon_policy(
+                    c, self.project_id or "")
             return 200, {"ok": True, "node_id": node["id"],
-                         "person_id": person_id, "status": "online"}
+                         "person_id": person_id, "status": "online",
+                         "policy": dpol.get("policy") or {}}
 
         if path == "/api/daemon/heartbeat":
             node_id = (body.get("node_id") or "").strip()
@@ -2751,19 +3822,39 @@ class Harness:
                 exit_code = int(body.get("exit_code", -1))
             except (TypeError, ValueError):
                 exit_code = -1
+            raw_stdout = body.get("stdout") or ""
+            raw_stderr = body.get("stderr") or ""
             with self.conn() as c:
                 node = db.get_daemon_node(c, node_id)
                 if not node or node.get("person_id") != person_id:
                     return 404, {"error": "unknown node"}
+                dpol = self.governance.daemon_policy(c, self.project_id or "")
+                max_out = int(dpol.get("max_stdout_bytes") or 65536)
+                max_err = int(dpol.get("max_stderr_bytes") or 16384)
+                try:
+                    had_secret = bool(self.policy.contains_secret(raw_stdout)
+                                      or self.policy.contains_secret(raw_stderr))
+                except Exception:
+                    had_secret = False
+                stdout = self.policy.redact(raw_stdout)[:max_out]
+                stderr = self.policy.redact(raw_stderr)[:max_err]
+                try:
+                    self.governance.evaluate(
+                        "daemon_result",
+                        {"stdout": raw_stdout, "stderr": raw_stderr,
+                         "text": raw_stdout + "\n" + raw_stderr},
+                        project_id=self.project_id or "", conn=c,
+                        actor=person_id, subject_id=job_id, log=True)
+                except Exception:
+                    pass
                 result = db.finish_daemon_job(
                     c, job_id=job_id, node_id=node_id, person_id=person_id,
-                    exit_code=exit_code,
-                    stdout=(body.get("stdout") or ""),
-                    stderr=(body.get("stderr") or ""))
+                    exit_code=exit_code, stdout=stdout, stderr=stderr)
                 if result is None:
                     return 404, {"error": "unknown or unclaimed job"}
             return 200, {"ok": True, "job_id": job_id,
-                         "exit_code": exit_code, "status": "done"}
+                         "exit_code": exit_code, "status": "done",
+                         "redacted": had_secret}
 
         if path == "/api/daemon/dispatch":
             person_id = self._me_person_id(headers)
@@ -2781,6 +3872,18 @@ class Harness:
                     return 404, {"error": "unknown node"}
                 if node.get("status") == "killed":
                     return 410, {"error": "node has been killed"}
+                gov = self.governance.evaluate(
+                    "daemon_command", {"command": command},
+                    project_id=self.project_id or "", conn=c, actor=person_id,
+                    subject_id=node_id, log=True)
+                if gov.get("final") == "block":
+                    primary = gov.get("primary") or {}
+                    return 403, {
+                        "ok": False, "code": "governance_blocked",
+                        "rule_id": primary.get("rule_id"),
+                        "reason": primary.get("reason") or "command blocked by policy",
+                        "error": primary.get("reason") or "command blocked by policy",
+                    }
                 job = db.create_daemon_job(
                     c, node_id=node_id, person_id=person_id, command=command,
                     workspace=body.get("workspace") or node.get("workspace") or "",

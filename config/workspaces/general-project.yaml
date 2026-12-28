@@ -1,0 +1,28 @@
+template:
+  id: general-project
+  name: "General Team Project"
+  description: "Any kind of team project: intake, work in progress, review, and done."
+  terminology:
+    workspace: "Workspace"
+    container: "Workstream"
+    item: "Item"
+    stage: "Stage"
+    artifact: "Deliverable"
+    dispatch: "Assign"
+    approver: "Approver"
+    member: "Member"
+  stages:
+    - { id: intake,      name: "Intake",      gate_after: false, required_artifacts: [note] }
+    - { id: in_progress, name: "In Progress", gate_after: false, required_artifacts: [decision_record] }
+    - { id: review,      name: "Review",      gate_after: true,  required_artifacts: [deliverable] }
+    - { id: done,        name: "Done",        gate_after: false, required_artifacts: [deliverable] }
+  resources:
+    - { kind: deliverable, label: "Deliverable", protected: [final, published] }
+  artifacts:
+    - { id: note,            label: "Note",            required_fields: [summary] }
+    - { id: decision_record, label: "Decision record", required_fields: [decision, rationale] }
+    - { id: deliverable,     label: "Deliverable",     required_fields: [summary, link] }
+  default_policy: { max_turns: 8, max_retries: 2, max_budget_usd_per_task: 10.0, context_ceiling_tokens: 25000 }
+  labels:
+    board_title: "Workstreams Board"
+  enabled_panels: [agents, handoffs, assign, cost, memory]

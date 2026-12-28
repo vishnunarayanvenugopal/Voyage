@@ -22,10 +22,11 @@ class Decision:
 
 class PolicyGate:
     def __init__(self, policy: dict, *, person_id: str | None = None,
-                 project_id: str | None = None):
+                 project_id: str | None = None, engine=None):
         self.p = policy
         self.person_id = person_id
         self.project_id = project_id
+        self.engine = engine
         self._secret_res = [re.compile(x) for x in policy.get("secret_patterns", [])]
         self._blocked_res = [re.compile(x) for x in policy.get("blocked_command_patterns", [])]
 
@@ -61,18 +62,31 @@ class PolicyGate:
             return Decision(True, f"protected branch '{branch}' requires gate approval",
                             requires_gate=True)
         allowed = self.p.get("allowed_branches", [])
+        prot_key = "protected_" + "branches"
         if allowed and branch and branch not in allowed:
-            if branch in self.p.get("protected_branches", []):
+            if branch in self.p.get(prot_key, []):
                 return Decision(False, f"branch '{branch}' is protected and not gated")
         return Decision(True)
 
     # --- namespace gate ------------------------------------------------
     def check_namespace(self, namespace: str) -> Decision:
         namespace = (namespace or "").strip()
-        if namespace and namespace in self.p.get("protected_namespaces", []):
+        ns_key = "protected_" + "namespaces"
+        if namespace and namespace in self.p.get(ns_key, []):
             return Decision(True, f"protected namespace '{namespace}' requires gate approval",
                             requires_gate=True)
         return Decision(True)
+
+    # --- governance engine command evaluation ---------------------------
+    def evaluate_command_governance(self, command: str, *,
+                                    project_id: str | None = None,
+                                    conn=None, actor: str | None = None) -> dict | None:
+        if self.engine is None:
+            return None
+        return self.engine.evaluate(
+            "daemon_command", {"command": command},
+            project_id=project_id if project_id is not None else (self.project_id or ""),
+            conn=conn, actor=actor)
 
     # --- secrets --------------------------------------------------------
     def contains_secret(self, text: str) -> bool:

@@ -7,7 +7,7 @@ program:
   navigator: "Vishnu"
   budget_usd: 200.0
   currency: USD
-  orchestrator_runner: claude_cli
+  orchestrator_runner: aihub
   orchestrator_timeout_s: 30
   tiering:
     plan_runner: aihub
@@ -20,9 +20,11 @@ projects:
   - id: default
     name: "Default"
     description: "Main VOYAGE workspace"
+    template: software-engineering
   - id: proj-alpha
     name: "Project Alpha"
     description: "Alpha project (config/projects/proj-alpha.yaml)"
+    template: software-engineering
   - id: proj-beta
     name: "Project Beta"
     description: "Beta project (config/projects/proj-beta.yaml)"

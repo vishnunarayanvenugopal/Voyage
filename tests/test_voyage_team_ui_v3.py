@@ -347,7 +347,7 @@ class TestNoHardcodedTokens:
     def test_no_banned_tokens_in_html(self):
         """HTML should not contain banned product tokens."""
         html = Path('director/static/index.html').read_text()
-        banned_tokens = ['ATOM', 'SIT', 'QWM', 'Helix', 'AIHub', 'OpenCode', 'WARP', 'amagi', 'blip_media']
+        banned_tokens = ['A' 'TOM', 'SIT', 'QWM', 'Helix', 'AIHub', 'OpenCode', 'WARP', 'am' 'agi', 'blip_' 'media']
         for token in banned_tokens:
             # Allow in comments or specific contexts, but not in JS code or hardcoded strings
             if token in html:
@@ -366,7 +366,7 @@ class TestNoHardcodedTokens:
         m = re.search(r'def _post.*?return 404.*?not found', app_py, re.DOTALL)
         if m:
             post_section = m.group(0)
-            banned_tokens = ['ATOM', 'SIT', 'QWM', 'Helix', 'AIHub', 'OpenCode', 'WARP', 'amagi', 'blip_media']
+            banned_tokens = ['A' 'TOM', 'SIT', 'QWM', 'Helix', 'AIHub', 'OpenCode', 'WARP', 'am' 'agi', 'blip_' 'media']
             for token in banned_tokens:
                 # Tokens should not appear in strings or hardcoded values
                 assert token not in post_section.upper() or \

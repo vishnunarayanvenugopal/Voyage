@@ -364,9 +364,241 @@ def init_db(conn: sqlite3.Connection) -> None:
     _migrate_scope(conn)
     _migrate_v2(conn)
     _migrate_daemon(conn)
+    _migrate_access(conn)
+    _migrate_mcp(conn)
+    _migrate_governance(conn)
+    _migrate_generic(conn)
     # Idempotent: fold any duplicate chat threads per (person_id, project_id)
     # into one canonical thread so history is never lost.
     consolidate_threads_per_user_project(conn)
+    conn.commit()
+
+
+def _migrate_mcp(conn: sqlite3.Connection) -> None:
+    """Additive, idempotent MCP hub tables (outbound servers, tools, policy, audit)."""
+    conn.executescript("""
+CREATE TABLE IF NOT EXISTS mcp_servers (
+  id              TEXT PRIMARY KEY,
+  name            TEXT NOT NULL UNIQUE,
+  description     TEXT NOT NULL DEFAULT '',
+  scope           TEXT NOT NULL DEFAULT 'global',
+  project_id      TEXT NOT NULL DEFAULT '',
+  transport       TEXT NOT NULL DEFAULT 'http',
+  endpoint        TEXT NOT NULL DEFAULT '',
+  args_json       TEXT NOT NULL DEFAULT '[]',
+  env_json        TEXT NOT NULL DEFAULT '{}',
+  cred_ref        TEXT,
+  auth_header     TEXT NOT NULL DEFAULT 'Authorization',
+  enabled         INTEGER NOT NULL DEFAULT 1,
+  health_status   TEXT NOT NULL DEFAULT 'unknown',
+  last_latency_ms INTEGER,
+  last_checked_at TEXT,
+  last_error      TEXT,
+  created_by      TEXT,
+  created_at      TEXT NOT NULL,
+  updated_at      TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS mcp_server_tools (
+  id                INTEGER PRIMARY KEY AUTOINCREMENT,
+  server_id         TEXT NOT NULL REFERENCES mcp_servers(id) ON DELETE CASCADE,
+  tool_name         TEXT NOT NULL,
+  description       TEXT NOT NULL DEFAULT '',
+  input_schema_json TEXT NOT NULL DEFAULT '{}',
+  read_only         INTEGER NOT NULL DEFAULT 0,
+  discovered_at     TEXT NOT NULL,
+  UNIQUE(server_id, tool_name)
+);
+CREATE TABLE IF NOT EXISTS mcp_tool_policies (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  scope      TEXT NOT NULL,
+  server_id  TEXT NOT NULL DEFAULT '',
+  tool_name  TEXT NOT NULL,
+  project_id TEXT NOT NULL DEFAULT '',
+  role_id    TEXT NOT NULL DEFAULT '',
+  mode       TEXT NOT NULL DEFAULT 'allow',
+  updated_by TEXT,
+  updated_at TEXT NOT NULL,
+  UNIQUE(scope, server_id, tool_name, project_id, role_id)
+);
+CREATE TABLE IF NOT EXISTS mcp_audit_log (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts           TEXT NOT NULL,
+  direction    TEXT NOT NULL,
+  server_id    TEXT NOT NULL DEFAULT '',
+  tool_name    TEXT NOT NULL,
+  user_id      TEXT,
+  token_id     TEXT,
+  project_id   TEXT NOT NULL DEFAULT '',
+  status       TEXT NOT NULL,
+  error        TEXT,
+  latency_ms   INTEGER,
+  args_hash    TEXT,
+  result_bytes INTEGER NOT NULL DEFAULT 0,
+  read_only    INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_mcp_audit_ts ON mcp_audit_log(id DESC);
+""")
+    conn.commit()
+
+
+def _migrate_governance(conn: sqlite3.Connection) -> None:
+    """Additive, idempotent governance rules, events, approvals, way-of-working state."""
+    conn.executescript("""
+CREATE TABLE IF NOT EXISTS governance_rule_overrides (
+  rule_id     TEXT NOT NULL,
+  project_id  TEXT NOT NULL DEFAULT '',
+  mode        TEXT NOT NULL DEFAULT 'enforce',
+  params_json TEXT NOT NULL DEFAULT '{}',
+  updated_by  TEXT,
+  updated_at  TEXT NOT NULL,
+  PRIMARY KEY (rule_id, project_id)
+);
+CREATE TABLE IF NOT EXISTS governance_events (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts           TEXT NOT NULL,
+  rule_id      TEXT NOT NULL,
+  category     TEXT NOT NULL,
+  mode         TEXT NOT NULL,
+  outcome      TEXT NOT NULL,
+  subject_type TEXT NOT NULL,
+  subject_id   TEXT,
+  project_id   TEXT NOT NULL DEFAULT '',
+  actor        TEXT,
+  detail       TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_gov_events_ts ON governance_events(id DESC);
+CREATE INDEX IF NOT EXISTS idx_gov_events_rule ON governance_events(rule_id, id DESC);
+CREATE TABLE IF NOT EXISTS approval_requests (
+  id                   TEXT PRIMARY KEY,
+  kind                 TEXT NOT NULL,
+  rule_id              TEXT,
+  task_id              TEXT,
+  goal_id              TEXT,
+  project_id           TEXT NOT NULL DEFAULT '',
+  requested_by         TEXT,
+  required_capability  TEXT NOT NULL DEFAULT 'gate.approve',
+  summary              TEXT,
+  payload_json         TEXT NOT NULL DEFAULT '{}',
+  status               TEXT NOT NULL DEFAULT 'pending',
+  decided_by           TEXT,
+  decision_note        TEXT,
+  created_at           TEXT NOT NULL,
+  decided_at           TEXT,
+  sla_due_at           TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_approvals_status ON approval_requests(status, created_at);
+CREATE TABLE IF NOT EXISTS way_of_working_state (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  project_id  TEXT NOT NULL DEFAULT '',
+  kind        TEXT NOT NULL,
+  data_json   TEXT NOT NULL DEFAULT '{}',
+  updated_by  TEXT,
+  updated_at  TEXT NOT NULL,
+  UNIQUE(project_id, kind)
+);
+CREATE TABLE IF NOT EXISTS project_templates (
+  project_id  TEXT PRIMARY KEY,
+  template_id TEXT NOT NULL,
+  updated_by  TEXT,
+  updated_at  TEXT NOT NULL
+);
+""")
+    conn.commit()
+
+
+def _migrate_generic(conn: sqlite3.Connection) -> None:
+    """Additive generic stage/resource columns on tasks and goals."""
+    tcols = {r["name"] for r in conn.execute("PRAGMA table_info(tasks)").fetchall()}
+    for col, ddl in (("stage", "TEXT DEFAULT ''"),
+                     ("resources_json", "TEXT DEFAULT '{}'")):
+        if col not in tcols:
+            conn.execute(f"ALTER TABLE tasks ADD COLUMN {col} {ddl}")
+    gcols = {r["name"] for r in conn.execute("PRAGMA table_info(goals)").fetchall()}
+    for col, ddl in (("stage", "TEXT DEFAULT ''"),
+                     ("resources_json", "TEXT DEFAULT '{}'")):
+        if col not in gcols:
+            conn.execute(f"ALTER TABLE goals ADD COLUMN {col} {ddl}")
+    conn.commit()
+
+
+def _migrate_access(conn: sqlite3.Connection) -> None:
+    """Additive, idempotent access & capabilities control-plane tables."""
+    conn.executescript("""
+CREATE TABLE IF NOT EXISTS users (
+  id            TEXT PRIMARY KEY,
+  display_name  TEXT NOT NULL DEFAULT '',
+  email         TEXT,
+  status        TEXT NOT NULL DEFAULT 'active',
+  created_at    TEXT NOT NULL,
+  updated_at    TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS roles (
+  id          TEXT PRIMARY KEY,
+  name        TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  builtin     INTEGER NOT NULL DEFAULT 0,
+  created_at  TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS role_capabilities (
+  role_id    TEXT NOT NULL REFERENCES roles(id) ON DELETE CASCADE,
+  capability TEXT NOT NULL,
+  PRIMARY KEY (role_id, capability)
+);
+CREATE TABLE IF NOT EXISTS user_roles (
+  user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  role_id    TEXT NOT NULL REFERENCES roles(id),
+  granted_by TEXT,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (user_id, role_id)
+);
+CREATE TABLE IF NOT EXISTS project_memberships (
+  id         TEXT PRIMARY KEY,
+  user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  project_id TEXT NOT NULL,
+  role_id    TEXT NOT NULL REFERENCES roles(id),
+  granted_by TEXT,
+  created_at TEXT NOT NULL,
+  UNIQUE(user_id, project_id, role_id)
+);
+CREATE TABLE IF NOT EXISTS user_capabilities (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  project_id TEXT NOT NULL DEFAULT '',
+  capability TEXT NOT NULL,
+  effect     TEXT NOT NULL CHECK(effect IN ('allow','deny')),
+  granted_by TEXT,
+  created_at TEXT NOT NULL,
+  UNIQUE(user_id, project_id, capability)
+);
+CREATE TABLE IF NOT EXISTS api_tokens (
+  id               TEXT PRIMARY KEY,
+  name             TEXT NOT NULL,
+  token_prefix     TEXT NOT NULL,
+  token_hash       TEXT NOT NULL UNIQUE,
+  owner_user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  kind             TEXT NOT NULL DEFAULT 'api',
+  scopes_json      TEXT NOT NULL DEFAULT '[]',
+  project_ids_json TEXT NOT NULL DEFAULT '[]',
+  expires_at       TEXT,
+  last_used_at     TEXT,
+  revoked_at       TEXT,
+  created_by       TEXT,
+  created_at       TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS access_audit (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts            TEXT NOT NULL,
+  actor_user_id TEXT,
+  auth_method   TEXT,
+  action        TEXT NOT NULL,
+  target        TEXT,
+  project_id    TEXT,
+  detail        TEXT,
+  allowed       INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS idx_access_audit_ts ON access_audit(id DESC);
+CREATE INDEX IF NOT EXISTS idx_api_tokens_hash ON api_tokens(token_hash);
+""")
     conn.commit()
 
 
@@ -521,6 +753,33 @@ def get_or_create_project_thread(conn: sqlite3.Connection,
     return tid
 
 
+def get_thread(conn, thread_id) -> dict | None:
+    """Return one chat thread row as a dict, or None when it does not exist."""
+    if not thread_id:
+        return None
+    row = conn.execute("SELECT * FROM chat_threads WHERE id=?",
+                       (thread_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def find_project_thread(conn, person_id: str | None = None,
+                        project_id: str | None = None) -> dict | None:
+    """Read-only canonical thread lookup for (person, project).
+
+    Mirrors get_or_create_project_thread's scope keys
+    (COALESCE(person_id,'local'), COALESCE(project_id,'')) and returns the
+    earliest thread (the canonical one) or None when none exists yet.
+    """
+    p_key = person_id or "local"
+    q_key = project_id or ""
+    row = conn.execute(
+        "SELECT * FROM chat_threads "
+        "WHERE COALESCE(person_id,'local')=? AND COALESCE(project_id,'')=? "
+        "ORDER BY COALESCE(created_at,'') ASC, rowid ASC LIMIT 1",
+        (p_key, q_key)).fetchone()
+    return dict(row) if row else None
+
+
 def _migrate_scope(conn: sqlite3.Connection) -> None:
     """Add (person_id, project_id) scope columns to pre-scope databases."""
     for table in ("tracks", "tasks", "handoffs", "agent_runs",
@@ -626,20 +885,24 @@ def delete_sub_track(conn, sub_track_id) -> None:
 def create_task(conn, *, track_id, sub_track_id, title, intent, runner,
                 status="running", person_id=None, project_id=None,
                 requires_gate=False, kick_count=0, branch="", namespace="",
-                mode="", scope_json="[]", goal_id=None, segment_index=0) -> str:
+                mode="", scope_json="[]", goal_id=None, segment_index=0,
+                stage="", resources=None) -> str:
     tid = gen_id("task")
     ts = now()
     scope_val = scope_json if isinstance(scope_json, str) else __import__("json").dumps(scope_json)
+    res_val = (resources if isinstance(resources, str)
+               else __import__("json").dumps(resources or {}))
     conn.execute(
         "INSERT INTO tasks(id,track_id,sub_track_id,title,intent,runner,status,"
         "whats_done,whats_next,cost_usd,requires_gate,kick_count,person_id,"
         "project_id,branch,namespace,mode,scope_json,goal_id,segment_index,"
-        "created_at,updated_at)"
-        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "stage,resources_json,created_at,updated_at)"
+        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (tid, track_id, sub_track_id, title, intent, runner, status, "", "", 0.0,
          1 if requires_gate else 0, int(kick_count or 0),
          person_id, project_id, branch or "", namespace or "", mode or "",
-         scope_val, goal_id, int(segment_index or 0), ts, ts),
+         scope_val, goal_id, int(segment_index or 0), stage or "", res_val,
+         ts, ts),
     )
     conn.commit()
     return tid
@@ -1639,12 +1902,14 @@ def pool_summary(conn) -> dict:
 # ---- decisions ledger ---------------------------------------------------
 
 def record_decision(conn, *, actor, track_id=None, topic, decision,
-                    status="open") -> str:
+                    status="open", project_id=None, person_id=None) -> str:
     did = gen_id("dec")
     conn.execute(
-        "INSERT INTO decisions(id,actor,track_id,topic,decision,status,created_at)"
-        " VALUES(?,?,?,?,?,?,?)",
-        (did, actor, track_id, topic, decision, status or "open", now()))
+        "INSERT INTO decisions(id,actor,track_id,topic,decision,status,"
+        "person_id,project_id,created_at)"
+        " VALUES(?,?,?,?,?,?,?,?,?)",
+        (did, actor, track_id, topic, decision, status or "open",
+         person_id, project_id, now()))
     conn.commit()
     return did
 
@@ -1654,12 +1919,15 @@ def resolve_decision(conn, decision_id, *, status="resolved") -> None:
     conn.commit()
 
 
-def list_decisions(conn, *, status=None, track_id=None, limit=50) -> list[dict]:
+def list_decisions(conn, *, status=None, track_id=None, limit=50,
+                   project_id=None) -> list[dict]:
     clauses, params = [], []
     if status:
         clauses.append("status=?"); params.append(status)
     if track_id:
         clauses.append("track_id=?"); params.append(track_id)
+    if project_id:
+        clauses.append("project_id IS ?"); params.append(project_id)
     where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
     params.append(int(limit))
     return [dict(r) for r in conn.execute(
@@ -1680,23 +1948,24 @@ def create_goal(conn, *, title="", direction="", track_id=None,
                 sub_track_id=None, project_id="", created_by="",
                 acceptance_criteria=None, max_waves=6, max_continuations=3,
                 runner="", branch="", namespace="", files=None,
-                created_at=None) -> str:
+                created_at=None, stage="") -> str:
     import json as _json
     gid = gen_id("goal")
     ts = created_at or now()
     criteria = acceptance_criteria if isinstance(acceptance_criteria, list) else (
         [acceptance_criteria] if acceptance_criteria else [])
     scope = files if isinstance(files, list) else []
+    current_stage = stage or "implement"
     conn.execute(
         "INSERT INTO goals(id,project_id,track_id,sub_track_id,title,direction,"
         "acceptance_criteria_json,status,created_by,wave_index,max_waves,"
-        "max_continuations,current_stage,runner,branch,namespace,scope_json,"
-        "created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,0,?,?,?,?,?,?,?,?,?)",
+        "max_continuations,current_stage,stage,runner,branch,namespace,scope_json,"
+        "created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,0,?,?,?,?,?,?,?,?,?,?)",
         (gid, project_id or "", track_id, sub_track_id, title or direction[:80],
          direction or title, _json.dumps(criteria), "active", created_by or "",
-         int(max_waves or 6), int(max_continuations or 3), "implement",
-         runner or "", branch or "", namespace or "", _json.dumps(scope),
-         ts, ts))
+         int(max_waves or 6), int(max_continuations or 3), current_stage,
+         stage or "", runner or "", branch or "", namespace or "",
+         _json.dumps(scope), ts, ts))
     conn.commit()
     return gid
 

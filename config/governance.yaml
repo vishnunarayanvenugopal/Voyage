@@ -1,0 +1,231 @@
+version: 1
+defaults:
+  mode: enforce
+rules:
+  # ── Approval gates ──────────────────────────────────────────────────────
+  - id: gate.protected_resource
+    category: gate
+    title: "Protected resources require human approval"
+    description: "A dispatch touching a protected resource (branch, environment, dataset, document, deliverable) pauses as a gate until an authorized approver decides."
+    severity: high
+    mode: enforce
+    locked: true
+    match: { subject: dispatch }
+    action: require_gate
+    params:
+      use_template_resource_lists: true
+      fallback_protected: [main, master, production, prod]
+      required_capability: gate.approve.protected
+    sla: { minutes: 240, escalate_to_capability: org_admin, notify: true }
+
+  - id: gate.high_cost_dispatch
+    category: gate
+    title: "High-cost dispatch requires approval"
+    description: "Estimated or accumulated cost above threshold pauses for approval."
+    severity: medium
+    mode: advisory
+    locked: false
+    match: { subject: dispatch }
+    action: require_gate
+    params: { est_cost_usd_threshold: 5.0, required_capability: gate.approve }
+
+  # ── Guardrails ──────────────────────────────────────────────────────────
+  - id: guardrail.daemon_blocklist
+    category: guardrail
+    title: "Block credential/IMDS exfiltration commands on daemon workers"
+    description: "Hub-side validation of every daemon command. Blocks metadata endpoints, credential dumps and process environment dumps."
+    severity: critical
+    mode: enforce
+    locked: true
+    match: { subject: daemon_command }
+    action: block
+    params:
+      command_patterns:
+        - '169\.254\.169\.254'
+        - 'metadata\.google\.internal'
+        - '169\.254\.170\.2'
+        - '\bprintenv\s+(AWS|SECRET|TOKEN|PASS|KEY)'
+        - 'cat\s+.*\.aws[/\\]credentials'
+        - 'cat\s+.*\.kube[/\\]config'
+        - '/proc/\d+/environ'
+      workspace_boundary: true
+      deny_paths: []
+
+  - id: guardrail.secret_echo
+    category: guardrail
+    title: "Never echo or return secret values"
+    description: "Secret values are redacted from tool output, daemon results and notifications before storage or display."
+    severity: critical
+    mode: enforce
+    locked: true
+    match: { subject: any }
+    action: redact
+    params: { source: policy.secret_patterns, zero_secret_echo: true }
+
+  - id: guardrail.daemon_max_output
+    category: guardrail
+    title: "Cap daemon output size"
+    description: "Daemon stdout and stderr are truncated to bounded sizes before being stored."
+    severity: low
+    mode: enforce
+    locked: false
+    match: { subject: daemon_result }
+    action: truncate
+    params: { max_stdout_bytes: 65536, max_stderr_bytes: 16384 }
+
+  - id: guardrail.wip_limit
+    category: guardrail
+    title: "Work-in-progress limits"
+    description: "Limits global and per-member active runs. Zero falls back to workspace team config values."
+    severity: medium
+    mode: enforce
+    locked: false
+    match: { subject: dispatch }
+    action: block
+    params: { max_total_active_runs: 0, max_active_runs_per_member: 0 }
+
+  - id: guardrail.budget_cap
+    category: guardrail
+    title: "Budget and cost caps"
+    description: "Blocks or gates dispatch when per-task, per-project or workspace spend exceeds configured caps."
+    severity: high
+    mode: enforce
+    locked: false
+    match: { subject: dispatch }
+    action: block
+    params:
+      max_budget_usd_per_task: 10.0
+      max_budget_usd_per_project: 0.0
+      max_budget_usd_workspace: 0.0
+      on_exceed: block
+
+  - id: guardrail.context_ceiling
+    category: guardrail
+    title: "Context token ceiling"
+    description: "Blocks dispatch or agent turns whose estimated context exceeds the configured ceiling."
+    severity: medium
+    mode: enforce
+    locked: false
+    match: { subject: dispatch | agent_turn }
+    action: block
+    params: { max_tokens: 25000 }
+
+  - id: guardrail.mcp_write_calls
+    category: guardrail
+    title: "MCP write tools require explicit permission"
+    description: "Write MCP tools are blocked in the read-only playground and require explicit capability outside it."
+    severity: medium
+    mode: enforce
+    locked: false
+    match: { subject: mcp_call }
+    action: require_gate
+    params: { write_tools_only: true, playground: block, required_capability: mcp.playground.write }
+
+  # ── Escalation / SLA ────────────────────────────────────────────────────
+  - id: escalation.gate_sla
+    category: escalation
+    title: "Gate approvals breach SLA"
+    description: "Pending approvals past their SLA due time are escalated and surfaced on the governance dashboard."
+    severity: medium
+    mode: enforce
+    locked: false
+    match: { subject: approval }
+    action: escalate
+    params: { sla_minutes: 240, notify: true, escalate_to_capability: org_admin }
+
+  - id: escalation.agent_stall
+    category: escalation
+    title: "Stalled worker run escalation"
+    description: "Worker runs silent beyond the threshold are escalated for triage."
+    severity: medium
+    mode: advisory
+    locked: false
+    match: { subject: agent_run }
+    action: notify
+    params: { silent_s: 180, notify_capability: project_admin }
+
+  # ── Way-of-working guardrails (generic, toggleable) ─────────────────────
+  - id: wayofworking.wip_cap
+    category: way_of_working
+    title: "Configurable WIP cap (default 3 active tracks)"
+    description: "Caps simultaneously active tracks and exposes a paused board with resume cards for overflow work."
+    severity: medium
+    mode: enforce
+    locked: false
+    match: { subject: dispatch }
+    action: block
+    params: { max_active_tracks: 3, pause_overflow: true }
+
+  - id: wayofworking.definition_of_done
+    category: way_of_working
+    title: "Definition of Done checklist gate"
+    description: "A five-point checklist must be complete before a task can transition to done."
+    severity: medium
+    mode: enforce
+    locked: false
+    match: { subject: task_done }
+    action: require_gate
+    params:
+      checklist:
+        - "Outcome verified against acceptance criteria"
+        - "Checks and tests passed"
+        - "Documentation updated"
+        - "No secrets or credentials exposed"
+        - "Handoff summary recorded"
+
+  - id: wayofworking.spec_first
+    category: way_of_working
+    title: "Spec-First brief before UI / architecture builds"
+    description: "Requires a short written brief (problem, scope, success criteria, non-goals) before UI or architecture work starts."
+    severity: medium
+    mode: advisory
+    locked: false
+    match: { subject: dispatch }
+    action: require_spec
+    params:
+      required_fields: [problem, scope, success_criteria, non_goals]
+      applies_to: [ui, architecture]
+
+  - id: wayofworking.event_driven_digest
+    category: way_of_working
+    title: "Event-driven digest mode"
+    description: "Suppresses noisy status-polling alerts and delivers a single periodic digest instead."
+    severity: low
+    mode: advisory
+    locked: false
+    match: { subject: notification }
+    action: suppress
+    params: { suppress_poll_alerts: true, digest_interval_minutes: 60 }
+
+  - id: wayofworking.quiet_hours
+    category: way_of_working
+    title: "Quiet-hours guardrail"
+    description: "Configurable local-timezone window during which non-urgent notifications are held."
+    severity: low
+    mode: advisory
+    locked: false
+    match: { subject: notification }
+    action: hold
+    params: { start: "22:00", end: "07:00", timezone: "local", enforce_notifications: false }
+
+  - id: wayofworking.weekly_outcome_metric
+    category: way_of_working
+    title: "Weekly outcome metric tracker"
+    description: "Tracks one headline outcome metric per project or team each week."
+    severity: low
+    mode: advisory
+    locked: false
+    match: { subject: outcome_metric }
+    action: track
+    params: { one_per_project: true, cadence: weekly }
+
+  - id: wayofworking.author_hour
+    category: way_of_working
+    title: "Author Hour reminder and tracker"
+    description: "Configurable weekly deep-writing slot with a completed-this-week tracker."
+    severity: low
+    mode: advisory
+    locked: false
+    match: { subject: author_hour }
+    action: remind
+    params: { day: "Friday", start: "09:00", duration_minutes: 90 }

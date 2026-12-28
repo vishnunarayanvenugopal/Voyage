@@ -487,6 +487,23 @@ class AgentMonitor:
             return None
 
     # ---- orphan reconciliation ----------------------------------------
+    def _close_orphan_task(self, c, task, rid, age) -> None:
+        """Close a non-goal task left 'running' after its worker died."""
+        tid = task.get("id")
+        if not tid or task.get("status") != "running" or task.get("goal_id"):
+            return
+        db.record_handoff(
+            c, task_id=tid, runner=task.get("runner") or "",
+            summary=(f"[orphan reconciled] run {rid or '-'} interrupted "
+                     f"after {age:.0f}s with no live handle."),
+            status="blocked",
+            person_id=task.get("person_id"), project_id=task.get("project_id"))
+        db.update_task(
+            c, tid, status="blocked",
+            whats_done="Run interrupted (orphan reconciled).",
+            whats_next="Inspect the run log and retry/reroute.")
+        db.release_locks_for(c, task_id=tid)
+
     def reconcile_orphans(self, now_ts=None, *, enforce_in_tests=False) -> list[str]:
         """Close unfinished runs that have no live handle (crashed workers).
 
@@ -539,6 +556,26 @@ class AgentMonitor:
                                        "segment_index": int(
                                            task.get("segment_index") or 0)})
                             resume_tasks.append((task, rid))
+                    elif task and task.get("status") == "running":
+                        # Crashed non-goal worker: close the dangling task too
+                        # so it does not linger as 'running' forever.
+                        self._close_orphan_task(c, task, rid, age)
+            # Sweep tasks already left dangling by an earlier reconcile/boot:
+            # status='running' with no unfinished run and no live handle.
+            dangling = c.execute(
+                "SELECT * FROM tasks t WHERE t.status='running' "
+                "AND t.goal_id IS NULL "
+                "AND EXISTS (SELECT 1 FROM agent_runs r WHERE r.task_id=t.id) "
+                "AND NOT EXISTS (SELECT 1 FROM agent_runs r "
+                "                WHERE r.task_id=t.id AND r.finished_at IS NULL)"
+            ).fetchall()
+            for row in dangling:
+                task = dict(row)
+                age = _age_s(task.get("updated_at") or task.get("created_at"),
+                             now_ts)
+                if age is None or age <= self.orphan_grace_s:
+                    continue
+                self._close_orphan_task(c, task, None, age)
             c.commit()
         for task, rid in resume_tasks:
             try:
@@ -1090,6 +1127,13 @@ class AgentMonitor:
         self._tick_active = True
         self._tick_kicks = 0
         self._tick_initial_live = self._live_worker_count()
+        try:
+            gov = getattr(self.h, "governance", None)
+            if gov is not None:
+                with self.h.conn() as gc:
+                    gov.expire_and_escalate(gc, now_ts=now_ts)
+        except Exception:
+            pass
         try:
             now_dt = datetime.fromtimestamp(now_ts, tz=timezone.utc)
             with self.h.conn() as c:

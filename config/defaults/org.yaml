@@ -1,0 +1,25 @@
+# Generic open-source org baseline (neutral defaults, safe to publish).
+org:
+  name: "Voyage Org Baseline"
+  owner: "platform-admin"
+
+policy:
+  max_turns: 8
+  max_retries: 2
+  max_budget_usd_per_task: 10.0
+  context_ceiling_tokens: 25000
+  allowed_branches: [develop, dev, staging]
+  protected_resources: [main, master, production, prod]
+  gate_required_for: [main, master, production, prod]
+  shim_dir: ""
+  preflight_script: ""
+  zero_secret_echo: true
+  secret_patterns:
+    - "(?i)(api[_-]?key|secret|token|password|passwd|bearer)\\s*[=:]\\s*\\S+"
+    - "(?i)AKIA[0-9A-Z]{16}"
+    - "-----BEGIN [A-Z ]*PRIVATE KEY-----"
+    - "keychain://voyage/\\S+"
+  blocked_command_patterns:
+    - "(?i)\\bprintenv\\b"
+    - "(?i)\\benv\\b\\s*$"
+    - "(?i)cat\\s+.*(\\.env|credentials|id_rsa|\\.pem|secret)"

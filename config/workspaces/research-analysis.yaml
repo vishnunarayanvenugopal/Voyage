@@ -1,0 +1,31 @@
+template:
+  id: research-analysis
+  name: "Research / Analysis"
+  description: "Frame a question, gather sources, synthesize findings, review, and publish."
+  terminology:
+    workspace: "Research Area"
+    container: "Workstream"
+    item: "Question"
+    stage: "Phase"
+    artifact: "Output"
+    dispatch: "Commission"
+    approver: "Reviewer"
+    member: "Researcher"
+  stages:
+    - { id: question,   name: "Question",   gate_after: false, required_artifacts: [source_brief] }
+    - { id: gather,     name: "Gather",     gate_after: false, required_artifacts: [source_brief] }
+    - { id: synthesize, name: "Synthesize", gate_after: false, required_artifacts: [analysis] }
+    - { id: review,     name: "Review",     gate_after: true,  required_artifacts: [peer_review] }
+    - { id: publish,    name: "Publish",    gate_after: true,  required_artifacts: [report] }
+  resources:
+    - { kind: dataset,     label: "Dataset",     protected: [restricted, sensitive] }
+    - { kind: publication, label: "Publication", protected: [final, external] }
+  artifacts:
+    - { id: source_brief, label: "Source brief", required_fields: [question, sources] }
+    - { id: analysis,     label: "Analysis",     required_fields: [findings, evidence] }
+    - { id: peer_review,  label: "Peer review",  required_fields: [reviewer, verdict] }
+    - { id: report,       label: "Report",       required_fields: [summary, conclusions] }
+  default_policy: { max_turns: 8, max_retries: 2, max_budget_usd_per_task: 10.0, context_ceiling_tokens: 25000 }
+  labels:
+    board_title: "Workstreams Board"
+  enabled_panels: [agents, handoffs, cost, memory, topology]

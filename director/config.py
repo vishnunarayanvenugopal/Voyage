@@ -8,9 +8,27 @@ import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG_DIR = ROOT / "config"
+DEFAULTS_DIR = CONFIG_DIR / "defaults"
 DEFAULT_CONFIG = CONFIG_DIR / "program.yaml"
 ORG_CONFIG = CONFIG_DIR / "org.yaml"              # L0 read-only baseline
 PROJECTS_DIR = CONFIG_DIR / "projects"            # L1 per-project rules
+
+
+def config_dir() -> Path:
+    """Overlay config directory (VOYAGE_CONFIG_DIR preferred, legacy alias)."""
+    raw = (os.environ.get("VOYAGE_CONFIG_DIR")
+           or os.environ.get("DIRECTOR_CONFIG_DIR"))
+    return Path(raw) if raw else CONFIG_DIR
+
+
+def load_governance() -> dict:
+    from .governance import load_governance_files
+    return load_governance_files(config_dir())
+
+
+def load_templates() -> dict:
+    from .workspaces import load_templates as _load
+    return _load(config_dir())
 
 # Numeric policy caps a narrower layer may only TIGHTEN (<=), never loosen.
 CAP_KEYS = ("max_turns", "max_retries", "max_budget_usd_per_task",
@@ -116,6 +134,13 @@ def discover_projects(projects_dir: str | Path | None = None) -> list[dict]:
         pid = str(proj.get("id") or p.stem).strip()
         if not pid:
             continue
+        resources = {}
+        if proj.get("repo"):
+            resources["repo"] = proj.get("repo")
+        if proj.get("env"):
+            resources["environment"] = proj.get("env")
+        if isinstance(proj.get("resources"), dict):
+            resources.update(proj.get("resources"))
         out.append({
             "id": pid,
             "name": str(proj.get("name") or pid),
@@ -123,6 +148,8 @@ def discover_projects(projects_dir: str | Path | None = None) -> list[dict]:
             "owner": proj.get("owner"),
             "repo": proj.get("repo"),
             "env": proj.get("env"),
+            "template": proj.get("template"),
+            "resources": resources,
             "source": f"config/projects/{p.name}",
         })
     return out
@@ -172,6 +199,13 @@ def load_scoped_config(person_id: str, project_id: str, *,
 
 
 def _validate(data: dict) -> None:
+    # A template-bound config may derive tracks from its workspace template.
+    if "tracks" not in data:
+        if data.get("template") or (data.get("project") or {}).get("template") \
+                or (data.get("workspace") or {}).get("template"):
+            data["tracks"] = []
+        else:
+            raise ValueError("config missing required section: tracks")
     for key in ("program", "runners", "policy", "tracks"):
         if key not in data:
             raise ValueError(f"config missing required section: {key}")

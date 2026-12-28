@@ -68,6 +68,8 @@ class VoyageDaemon:
         self.poll_interval = max(1, int(poll_interval))
         self.node_id: str | None = None
         self._stop = False
+        self.hub_patterns: list[re.Pattern] = []
+        self.max_stdout_bytes: int = _MAX_OUTPUT_BYTES
 
     # ------------------------------------------------------------------ #
     # Internal helpers                                                      #
@@ -76,7 +78,7 @@ class VoyageDaemon:
     def _request(self, path: str, payload: dict | None = None,
                  method: str = "POST") -> dict:
         url = f"{self.hub_url}{path}"
-        data = json.dumps(payload or {}).encode()
+        data = None if method.upper() == "GET" else json.dumps(payload or {}).encode()
         req = urllib.request.Request(
             url, data=data, method=method,
             headers={
@@ -94,7 +96,8 @@ class VoyageDaemon:
             raise RuntimeError(f"HTTP {exc.code}: {body[:200]}")
 
     def _check_policy(self, cmd: str) -> None:
-        for pat in BLOCKED_PATTERNS:
+        hub = getattr(self, "hub_patterns", []) or []
+        for pat in list(hub) + list(BLOCKED_PATTERNS):
             if pat.search(cmd):
                 raise PolicyViolation(
                     f"command blocked by security policy (pattern: {pat.pattern!r}): "
@@ -122,6 +125,24 @@ class VoyageDaemon:
             "token": self.token,
         })
         self.node_id = resp["node_id"]
+        try:
+            pol = resp.get("policy") if isinstance(resp.get("policy"), dict) else None
+            if pol is None:
+                fetched = self._request("/api/daemon/policy", method="GET")
+                pol = fetched.get("policy") if isinstance(fetched, dict) else None
+            if isinstance(pol, dict):
+                pats = []
+                for pat in (pol.get("command_patterns") or []):
+                    try:
+                        pats.append(re.compile(str(pat), re.I))
+                    except re.error:
+                        continue
+                if pats:
+                    self.hub_patterns = pats
+                if pol.get("max_stdout_bytes"):
+                    self.max_stdout_bytes = int(pol.get("max_stdout_bytes"))
+        except Exception:
+            pass
         return resp
 
     def heartbeat(self) -> dict:
@@ -137,7 +158,7 @@ class VoyageDaemon:
             "node_id": self.node_id,
             "job_id": job_id,
             "exit_code": exit_code,
-            "stdout": stdout[:_MAX_OUTPUT_BYTES],
+            "stdout": stdout[:getattr(self, "max_stdout_bytes", _MAX_OUTPUT_BYTES)],
             "stderr": stderr[:_MAX_OUTPUT_BYTES // 4],
         })
 

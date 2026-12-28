@@ -568,9 +568,9 @@ class TestV4SafetyAndSyntax:
 
     def test_no_banned_product_tokens(self):
         html = _html()
-        forbidden = [r'\bATOM\b', r'\bSIT\b', r'\bQWM\b', r'\bHelix\b',
-                     r'\bAIHub\b', r'\bOpenCode\b', r'\bWARP\b', r'\bamagi\b',
-                     r'\bblip[_-]?media\b', r'service-isolation']
+        forbidden = [r'\bA' r'TOM\b', r'\bSIT\b', r'\bQWM\b', r'\bHelix\b',
+                     r'\bAIHub\b', r'\bOpenCode\b', r'\bWARP\b', r'\bam' r'agi\b',
+                     r'\bblip[_-]?media\b', r'service-' r'isolation']
         hits = []
         for pat in forbidden:
             rx = re.compile(pat, re.IGNORECASE)

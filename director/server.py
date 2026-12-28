@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -14,6 +15,19 @@ from .app import Harness
 STATIC = Path(__file__).resolve().parent / "static"
 HOST = os.environ.get("DIRECTOR_HOST", "0.0.0.0")
 PORT = int(os.environ.get("DIRECTOR_PORT", "8787"))
+
+_ASSET_RE = re.compile(r"^[a-z0-9_]+\.(css|js)$")
+
+
+def asset_path(name: str) -> Path | None:
+    """Resolve a static asset name under STATIC (allowlist, no traversal)."""
+    if not name or not _ASSET_RE.match(name):
+        return None
+    base = STATIC.resolve()
+    candidate = (base / name).resolve()
+    if candidate.parent != base or not candidate.exists():
+        return None
+    return candidate
 
 _harness: Harness | None = None
 
@@ -57,10 +71,26 @@ class Handler(BaseHTTPRequestHandler):
             return self._send_file("index.html", "text/html; charset=utf-8")
         if path == "/healthz":
             return self._send_json(200, {"ok": True})
+        if path.startswith("/assets/"):
+            name = path[len("/assets/"):]
+            target = asset_path(name)
+            if target is None:
+                return self._send_json(404, {"error": "not found"})
+            ctype = ("text/css; charset=utf-8" if name.endswith(".css")
+                     else "application/javascript; charset=utf-8")
+            data = target.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
         if path.startswith("/api/"):
             # Pass the raw path so GET handlers can read query-string params.
             hdrs = dict(self.headers)
-            status, payload = get_harness().route("GET", self.path, None, headers=hdrs)
+            status, payload = get_harness().route(
+                "GET", self.path, None, headers=hdrs,
+                remote_addr=self.client_address[0])
             return self._send_json(status, payload)
         return self._send_json(404, {"error": "not found"})
 
@@ -89,12 +119,42 @@ class Handler(BaseHTTPRequestHandler):
         # SSE streaming endpoint: use text/event-stream response
         hdrs = dict(self.headers)
         if path == "/api/chat/stream":
-            status, payload = get_harness().route("POST", path, body,
-                                                  headers=hdrs)
+            status, payload = get_harness().route(
+                "POST", path, body, headers=hdrs,
+                remote_addr=self.client_address[0])
             return self._send_sse(status, payload)
         hdrs = dict(self.headers)
-        status, payload = get_harness().route("POST", path, body, headers=hdrs)
+        status, payload = get_harness().route(
+            "POST", path, body, headers=hdrs,
+            remote_addr=self.client_address[0])
         return self._send_json(status, payload)
+
+    def _read_json_body(self):
+        length = int(self.headers.get("Content-Length", 0))
+        raw = self.rfile.read(length) if length else b""
+        try:
+            return json.loads(raw) if raw else {}
+        except json.JSONDecodeError:
+            return None
+
+    def _do_write(self, method: str):
+        path = self.path.split("?", 1)[0]
+        if not path.startswith("/api/"):
+            return self._send_json(404, {"error": "not found"})
+        body = self._read_json_body()
+        if body is None:
+            return self._send_json(400, {"error": "invalid JSON"})
+        hdrs = dict(self.headers)
+        status, payload = get_harness().route(
+            method, self.path, body, headers=hdrs,
+            remote_addr=self.client_address[0])
+        return self._send_json(status, payload)
+
+    def do_PUT(self):
+        return self._do_write("PUT")
+
+    def do_DELETE(self):
+        return self._do_write("DELETE")
 
 
 def make_server(host=HOST, port=PORT) -> ThreadingHTTPServer:
